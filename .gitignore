@@ -1,0 +1,26 @@
+# secrets
+.env
+.env.*
+!.env.example
+# personal data and outputs
+targets.json
+record.json
+nosub.json
+subtitle_queue.json
+recordings/
+字幕文件/
+*.mp4
+*.flv
+*.srt
+*.ass
+*.app
+# backups, environments, system files
+*.bak*
+*.before-*
+tt-venv/
+.venv/
+__pycache__/
+.DS_Store
+subtitles/fonts/*.ttc
+subtitles/fonts/*.ttf
+subtitles/fonts/*.otf
