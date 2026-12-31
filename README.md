@@ -38,7 +38,8 @@ flowchart LR
 | Problem | What was done |
 |---|---|
 | **Missed or duplicate alerts** | Offline status needs 3 consecutive checks (debounce). Creators who are live when the notifier restarts get a new alert. Alerts are retried until delivered. Messages are sent as plain text, because Markdown mode broke on usernames containing `_`. |
-| **Recordings cut short or frozen** | The watchdog reads the FLV as it is written and counts new audio/video frames. Counting bytes is not enough: a stream once kept sending data with no frames for 33 minutes. After 60 s without frames, the part is restarted on the next source: original FLV → other-quality FLV → HLS. A source that returns nothing is skipped the same way. Parts left over from a crash are recovered at startup. Recording does not start when disk space is low. |
+| **Recordings cut short or frozen** | The watchdog reads the FLV as it is written and counts new audio/video frames. Counting bytes is not enough: a stream once kept sending data with no frames for 33 minutes. After 60 s without frames, the part is restarted on the next source: direct FLV → yt-dlp original FLV → yt-dlp other-quality FLV → yt-dlp HLS. A source that returns nothing is skipped the same way. Parts left over from a crash are recovered at startup. Recording does not start when disk space is low. |
+| **yt-dlp reporting live streams as offline** | yt-dlp 2026.12 gets HTTP 400 from TikTok's `webcast/room/info` on streams without HLS, then reports "not currently live" (yt-dlp issue #16850; fix proposed in PR #16783, not yet merged). The first source is therefore a direct one: the stream address comes from `www.tiktok.com/api-live/user/room` (no login needed), and `flv_fetch.py` saves the FLV using only the standard library. Whether a stream has ended is decided by that endpoint's status, not by yt-dlp's message. |
 | **Reconnect artefacts in FLV** | Before conversion, each raw FLV is passed through `flv_stitcher.py` (from [Michele0303/tiktok-live-recorder](https://github.com/Michele0303/tiktok-live-recorder), MIT). It joins connections appended to one file, drops resent seconds and continues restarted timestamps. It also reports how many seconds of picture the file really holds. If the converted video is shorter than that, the original is kept and a warning is sent. |
 | **"Cannot Decode" on export** | Streams change resolution mid-broadcast (for example 720×1280 → 360×654). Each part is re-encoded to a fixed frame size, constant frame rate and 48 kHz AAC before concatenation. |
 | **Subtitles drifting ~14 s out of sync** | Root cause: live AAC audio drops packets. Decoders that close up the gaps turned a 506.3 s stream into 492.7 s of audio, so every timestamp after a gap was early. Fixed with `aresample=async=1:first_pts=0`, which fills the gaps with silence, both when merging and before speech recognition. Verified by comparing word timestamps with voice-activity detection. |
@@ -69,6 +70,7 @@ flowchart LR
 notifier/
   tiktok_live_notifier.py   alerts, Telegram commands, recording, subtitle and upload queues
   tg_upload.py              uploads a video to the chosen group topic as the bot (splits > 2 GB)
+  flv_fetch.py              direct FLV downloader (standard library only), first recording source
   flv_stitcher.py           joins reconnects inside a raw FLV (third-party, MIT, see credits)
   start-notifier.command    launcher (reads .env); add to Login Items
   .env.example              Telegram bot token + chat ID

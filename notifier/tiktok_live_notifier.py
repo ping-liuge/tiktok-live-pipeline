@@ -228,6 +228,7 @@ class Session:
         self.fmt = 0                        # 下一段用 FORMATS 里的第几种线路
         self.fails = 0                      # 连续几段没录到内容
         self.switches = 0                   # 因为没画面换了几次线路
+        self.api_status: int | None = None  # 直连时 TikTok 接口说的状态: 2 在直播, 4 没直播
 
 
 sessions: dict[str, Session] = {}
@@ -237,17 +238,59 @@ def raw_files(base: Path) -> list[Path]:
     return sorted(p for p in REC_DIR.glob(base.name + ".raw.*") if p.is_file())
 
 
-# 卡住时依次换下一种: 原画 FLV -> 其他画质的 FLV (另一条拉流地址) -> HLS, 然后再回到原画
+# 录制线路, 卡住或拿不到内容时依次换下一种:
+#   直连 = 自己向 TikTok 的 api-live/user/room 要地址, 用 flv_fetch.py 直接存流 (不依赖 yt-dlp)
+#   其余三种由 yt-dlp 负责 (yt-dlp 2026.12 在没有 HLS 的直播上会报 400 并误判「没在直播」, 所以放在后面)
 FORMATS = [
-    ("原画 FLV", "best[ext=flv]/best"),
-    ("其他画质 FLV", "best[ext=flv][format_id!=rtmp-pull][format_id!*=origin]/best[ext=flv]/best"),
-    ("HLS", "best[protocol^=m3u8]/best"),
+    ("直连 FLV", "direct", ""),
+    ("yt-dlp 原画 FLV", "ytdlp", "best[ext=flv]/best"),
+    ("yt-dlp 其他画质 FLV", "ytdlp", "best[ext=flv][format_id!=rtmp-pull][format_id!*=origin]/best[ext=flv]/best"),
+    ("yt-dlp HLS", "ytdlp", "best[protocol^=m3u8]/best"),
 ]
+FETCHER = HERE / "flv_fetch.py"
+_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+_QUALITY = ["origin", "uhd_60", "uhd", "hd_60", "hd", "sd", "ld"]
+
+
+async def stream_urls(u: str) -> tuple[int | None, list[tuple[str, str]]]:
+    """问 TikTok 要直播的 FLV 地址. 返回 (状态: 2=在直播, 4=没直播, None=没问到, [(说明, 地址), ...] 画质从高到低)"""
+    try:
+        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": _UA}) as c:
+            r = await c.get("https://www.tiktok.com/api-live/user/room",
+                            params={"aid": "1988", "sourceType": "54", "uniqueId": u})
+        d = r.json().get("data") or {}
+    except Exception as e:
+        log.warning("[@%s] 直连地址没问到: %r", u, e)
+        return None, []
+    return parse_room(d)
+
+
+def parse_room(d: dict) -> tuple[int | None, list[tuple[str, str]]]:
+    """从 api-live/user/room 的 data 里取出 FLV 地址, 画质从高到低. 有两组地址 (A: streamData, B: hevcStreamData;
+    B 组名字里有 hevc, 但实测里面也可能是 H.264), 同画质先用 A 组."""
+    status = (d.get("user") or {}).get("status")
+    if status != 2:
+        return status, []
+    blocks = {}
+    for key, codec in (("streamData", "A"), ("hevcStreamData", "B")):
+        try:
+            raw = (((d.get("liveRoom") or {}).get(key) or {}).get("pull_data") or {}).get("stream_data")
+            blocks[codec] = json.loads(raw).get("data", {}) if raw else {}
+        except (ValueError, AttributeError):
+            blocks[codec] = {}
+    out = []
+    for name in _QUALITY:
+        for codec in ("A", "B"):
+            url = ((blocks[codec].get(name) or {}).get("main") or {}).get("flv")
+            if url:
+                out.append((f"{name}/{codec}", url))
+    return status, out
 
 
 def recorder_command(u: str, base: Path, fmt: int = 0) -> list[str]:
     cmd = [sys.executable, "-m", "yt_dlp", "--no-part", "--no-progress", "--newline",
-           "--hls-use-mpegts", "-f", FORMATS[fmt % len(FORMATS)][1],
+           "--hls-use-mpegts", "-f", FORMATS[fmt % len(FORMATS)][2] or "best[ext=flv]/best",
            "-o", f"{base}.raw.%(ext)s"]
     if FFMPEG:
         cmd += ["--ffmpeg-location", FFMPEG]
@@ -284,9 +327,16 @@ async def start_recording(u: str) -> None:
         sess = sessions[u] = Session(u)
     sess.count += 1
     base = REC_DIR / f"{u}_{sess.stamp}_part{sess.count}"
+    label, kind, _ = FORMATS[sess.fmt % len(FORMATS)]
+    sess.api_status = None
+    if kind == "direct":
+        sess.api_status, urls = await stream_urls(u)
+        label = f"{label}, {urls[0][0]}" if urls else f"{label}, 没拿到地址 (状态 {sess.api_status})"
+        cmd = [sys.executable, str(FETCHER), urls[0][1] if urls else "", f"{base}.raw.flv"]
+    else:
+        cmd = recorder_command(u, base, sess.fmt)
     proc = await asyncio.create_subprocess_exec(
-        *recorder_command(u, base, sess.fmt), stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT)
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     rec = Recording(u, proc, base, sess.fmt)
     recorders[u] = rec
     if shutil.which("caffeinate"):           # macOS: 录制期间不让电脑睡眠
@@ -294,7 +344,7 @@ async def start_recording(u: str) -> None:
             await asyncio.create_subprocess_exec("caffeinate", "-i", "-w", str(proc.pid))
         except Exception:
             pass
-    log.info("[@%s] 开始录制 -> %s (%s)", u, base.name, FORMATS[sess.fmt % len(FORMATS)][0])
+    log.info("[@%s] 开始录制 -> %s (%s)", u, base.name, label)
     asyncio.create_task(watchdog(rec))
     asyncio.create_task(watch_recording(rec, sess))
 
@@ -428,7 +478,7 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
             await start_recording(u)
         return
 
-    ended = any("not currently live" in t for t in rec.tail)
+    ended = sess.api_status == 4             # 只信 TikTok 接口; yt-dlp 的「没在直播」可能是误判
     if not files and want_more and not ended and sess.fails < len(FORMATS) - 1:
         sess.fails += 1                      # 这一段没录到内容: 换一条线路马上再试
         sess.fmt = (rec.fmt + 1) % len(FORMATS)
@@ -441,8 +491,9 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
     if not files and not sess.parts and not stopped:   # 一点都没录到
         if sessions.get(u) is sess:
             del sessions[u]
-        if any("not currently live" in t for t in rec.tail):
-            rec_retry_at[u] = time.time() + 120       # 其实已经下播, 不算故障
+        if ended:                                    # TikTok 接口说已经下播, 不算故障
+            rec_retry_at[u] = time.time() + 120
+            log.info("[@%s] TikTok 接口显示已经下播, 不录了", u)
             return
         rec_retry_at[u] = time.time() + REC_RETRY_AFTER
         log.warning("[@%s] 录制失败 (exit %s): %s", u, code, " | ".join(rec.tail))
