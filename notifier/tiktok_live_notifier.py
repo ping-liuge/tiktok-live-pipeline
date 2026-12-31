@@ -7,6 +7,11 @@ TikTok Live Notifier + Telegram 名单管理 + 自动录制
     /rec 用户名    /norec 用户名
 - 录完自动交给「阿语字幕」生成中文字幕版 (*_注音.mp4), 一次处理一个:
     /sub 查看字幕进度   /nosub 用户名 不加字幕   /sub 用户名 恢复
+- 做好的视频由 bot 自动传到你群里的某个话题 (把 bot 拉进群, 在那个话题里发 /uploadhere@bot名),
+  传完删除电脑上的视频
+- 录制时盯着「有没有新画面」, 一分钟没有就重连并换一条线路 (原画 FLV / 其他画质 FLV / HLS)
+- 录好的原始文件先用 flv_stitcher (来自 Michele0303/tiktok-live-recorder, MIT) 理顺再转换;
+  转出来比实际录到的画面短, 就保留原始文件并提醒你
 """
 from __future__ import annotations
 
@@ -25,6 +30,14 @@ from pathlib import Path
 
 import httpx
 from TikTokLive import TikTokLiveClient
+
+try:                                             # 同文件夹里的 flv_stitcher.py (MIT, 见文件开头)
+    from flv_stitcher import _is_media, plan_flv_stitch, write_flv_stitch
+except ImportError:                              # 缺了它也能录, 只是不做拼接
+    plan_flv_stitch = write_flv_stitch = None
+
+    def _is_media(tag_type, body):
+        return tag_type in (8, 9) and len(body) > 2
 
 POLL_INTERVAL = int(os.getenv("TT_POLL_INTERVAL", "60"))     # 每轮间隔(秒)
 OFFLINE_CONFIRM = int(os.getenv("TT_OFFLINE_CONFIRM", "3"))  # 连续几次未开播才算下播
@@ -45,12 +58,29 @@ SUB_RUN = next((p for p in (os.getenv("SUBTITLE_RUN", ""),
                             str(HERE.parent / "阿语字幕程序" / "run.sh"),
                             str(HERE.parent / "subtitles" / "run.sh"))
                 if p and Path(p).is_file()), None)
+UPLOADER = HERE / "tg_upload.py"
+UP_QUEUE_FILE = HERE / "upload_queue.json"
+UP_SINCE_FILE = HERE / "upload_since.txt"     # 这个时间之后做好的字幕版视频, 启动时补传
+UP_TARGET_FILE = HERE / "upload_target.json"  # 传到哪个群的哪个话题: 在那里发 /uploadhere@bot名 设置
+
+
+def upload_ready() -> bool:
+    return (UPLOADER.is_file() and UP_TARGET_FILE.is_file() and bool(TG_BOT_TOKEN)
+            and bool(os.getenv("TG_API_ID")) and bool(os.getenv("TG_API_HASH")))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-7s  %(message)s",
                     datefmt="%Y-%m-%d %H:%M:%S")
 log = logging.getLogger("tt-notifier")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("TikTokLive").setLevel(logging.WARNING)
+try:                                             # 同时写进 notifier.log (最多 3 个 x 5 MB), 出问题时能回头查
+    import logging.handlers
+    _fh = logging.handlers.RotatingFileHandler(HERE / "notifier.log", maxBytes=5_000_000,
+                                               backupCount=2, encoding="utf-8")
+    _fh.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logging.getLogger().addHandler(_fh)
+except OSError:
+    pass
 
 HELP = ("管理主播的指令:\n"
         "添加:  /add 用户名\n"
@@ -60,10 +90,13 @@ HELP = ("管理主播的指令:\n"
         "关闭自动录制:  /norec 用户名\n"
         "字幕进度:  /sub\n"
         "某人录完不加字幕:  /nosub 用户名  (恢复: /sub 用户名)\n"
+        "自动上传到群里的话题: 在那个话题里发 /uploadhere@bot用户名  (关闭: /noupload)\n"
         "也可以直接发 +用户名 或 -用户名; 一次可写多个, 用空格隔开; "
         "发 tiktok.com/@用户名 的主页链接也行.")
 
 CMDS = [
+    ("noupload", ["/noupload", "关闭上传", "不上传"]),
+    ("uploadhere", ["/uploadhere"]),
     ("nosub", ["/nosub", "nosub", "不加字幕", "关闭字幕"]),
     ("sub", ["/sub", "sub", "字幕"]),
     ("norec", ["/norec", "/unrec", "norec", "停止录制", "取消录制", "关闭录制", "不录"]),
@@ -101,10 +134,13 @@ class Monitor:
 
 
 class Recording:
-    def __init__(self, username: str, proc, base: Path) -> None:
+    def __init__(self, username: str, proc, base: Path, fmt: int = 0) -> None:
         self.username = username
         self.proc = proc
         self.base = base
+        self.fmt = fmt                          # 用的是 FORMATS 里的第几种线路
+        self.scan = FlvScan()
+        self.stall_note = ""
         self.started = time.time()
         self.tail: collections.deque[str] = collections.deque(maxlen=8)
         self.stopped_by_user = False
@@ -188,6 +224,10 @@ class Session:
         self.parts: list[Path] = []
         self.count = 0
         self.stopped_by_user = False
+        self.wall = 0.0                     # 有内容的片段一共录了多少秒 (墙上时间)
+        self.fmt = 0                        # 下一段用 FORMATS 里的第几种线路
+        self.fails = 0                      # 连续几段没录到内容
+        self.switches = 0                   # 因为没画面换了几次线路
 
 
 sessions: dict[str, Session] = {}
@@ -197,9 +237,17 @@ def raw_files(base: Path) -> list[Path]:
     return sorted(p for p in REC_DIR.glob(base.name + ".raw.*") if p.is_file())
 
 
-def recorder_command(u: str, base: Path) -> list[str]:
+# 卡住时依次换下一种: 原画 FLV -> 其他画质的 FLV (另一条拉流地址) -> HLS, 然后再回到原画
+FORMATS = [
+    ("原画 FLV", "best[ext=flv]/best"),
+    ("其他画质 FLV", "best[ext=flv][format_id!=rtmp-pull][format_id!*=origin]/best[ext=flv]/best"),
+    ("HLS", "best[protocol^=m3u8]/best"),
+]
+
+
+def recorder_command(u: str, base: Path, fmt: int = 0) -> list[str]:
     cmd = [sys.executable, "-m", "yt_dlp", "--no-part", "--no-progress", "--newline",
-           "--hls-use-mpegts", "-f", "best[ext=flv]/best",
+           "--hls-use-mpegts", "-f", FORMATS[fmt % len(FORMATS)][1],
            "-o", f"{base}.raw.%(ext)s"]
     if FFMPEG:
         cmd += ["--ffmpeg-location", FFMPEG]
@@ -237,32 +285,87 @@ async def start_recording(u: str) -> None:
     sess.count += 1
     base = REC_DIR / f"{u}_{sess.stamp}_part{sess.count}"
     proc = await asyncio.create_subprocess_exec(
-        *recorder_command(u, base), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-    rec = Recording(u, proc, base)
+        *recorder_command(u, base, sess.fmt), stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT)
+    rec = Recording(u, proc, base, sess.fmt)
     recorders[u] = rec
     if shutil.which("caffeinate"):           # macOS: 录制期间不让电脑睡眠
         try:
             await asyncio.create_subprocess_exec("caffeinate", "-i", "-w", str(proc.pid))
         except Exception:
             pass
-    log.info("[@%s] 开始录制 -> %s", u, base.name)
+    log.info("[@%s] 开始录制 -> %s (%s)", u, base.name, FORMATS[sess.fmt % len(FORMATS)][0])
     asyncio.create_task(watchdog(rec))
     asyncio.create_task(watch_recording(rec, sess))
 
 
+class FlvScan:
+    """边录边读 FLV: 每次调用告诉你从上次到现在多了几帧音视频. 不是 FLV (例如 HLS) 返回 -1."""
+    def __init__(self) -> None:
+        self.path: Path | None = None
+        self.pos = 0
+
+    def update(self, path: Path) -> int:
+        if path != self.path:
+            self.path, self.pos = path, 0
+        size = path.stat().st_size
+        new = 0
+        with open(path, "rb") as f:
+            if self.pos == 0:
+                head = f.read(13)
+                if len(head) < 13:
+                    return 0
+                if head[:4] != b"FLV\x01":
+                    return -1
+                self.pos = 13
+            while self.pos + 11 <= size:
+                f.seek(self.pos)
+                h = f.read(11)
+                if h[:4] == b"FLV\x01":                     # 中途重连: 新的文件头
+                    if self.pos + 13 > size:
+                        break
+                    self.pos += 13
+                    continue
+                kind, n = h[0] & 0x1F, int.from_bytes(h[1:4], "big")
+                if kind not in (8, 9, 18) or h[8:11] != b"\0\0\0":   # 乱码: 跳到下一个文件头
+                    rest = f.read(min(size - self.pos - 11, 8 << 20))
+                    k = (h[1:] + rest).find(b"FLV\x01")
+                    if k < 0:
+                        self.pos = max(self.pos + 1, size - 12)
+                        break
+                    self.pos += 1 + k
+                    continue
+                end = self.pos + 11 + n + 4
+                if end > size:                               # 这一帧还没写完
+                    break
+                if kind != 18 and _is_media(kind, f.read(min(n, 2))):
+                    new += 1
+                self.pos = end
+        return new
+
+
 async def watchdog(rec: Recording) -> None:
-    """片段文件一段时间不再变大, 说明连接挂住了 (主播掉线重连后旧连接不再有画面), 主动断开重连."""
+    """一分钟没有新的音视频帧就断开重连 (换下一条线路).
+    只看文件大小不够: 服务器可能一直在发数据, 里面却没有画面."""
     step = max(1, STALL_SECONDS // 4)
-    last, quiet = 0, 0
+    quiet, last = 0, 0
     while rec.proc.returncode is None:
         await asyncio.sleep(step)
         if rec.proc.returncode is not None:
             return
-        size = sum(p.stat().st_size for p in raw_files(rec.base))
-        quiet = quiet + step if size - last < 32_000 else 0
-        last = size
+        files = raw_files(rec.base)
+        size = sum(p.stat().st_size for p in files)
+        try:
+            frames = rec.scan.update(files[0]) if files else 0
+        except OSError:
+            frames = -1
+        moved = (size - last >= 32_000) if frames < 0 else frames > 0
+        grew, last = size - last, size
+        quiet = 0 if moved else quiet + step
         if quiet >= STALL_SECONDS:
-            log.warning("[@%s] 已 %d 秒收不到新画面, 断开重连", rec.username, quiet)
+            rec.stall_note = f"{quiet} 秒没有新画面" + (
+                f" (文件还在变大, 最近 {step} 秒多了 {grew // 1024} KB)" if grew > 0 else "")
+            log.warning("[@%s] %s, 断开重连", rec.username, rec.stall_note)
             rec.stalled = True
             await terminate(rec.proc)
             return
@@ -301,13 +404,35 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
         else:
             p.unlink(missing_ok=True)        # 几乎是空的片段, 丢掉
     sess.parts.extend(files)
+    took = time.time() - rec.started
+    if files:
+        sess.wall += took
+    log.info("[@%s] 片段 %s 结束: exit %s, 用时 %.1f 分钟, 文件 %s | %s", u, rec.base.name, code, took / 60,
+             fmt_size(sum(p.stat().st_size for p in files)) if files else "无",
+             " | ".join(list(rec.tail)[-3:])[:400])
     stopped = rec.stopped_by_user or sess.stopped_by_user
     mon = monitors.get(u)
     want_more = (u in record_set and not stopped and mon is not None and mon.status == "直播中")
 
+    if rec.stalled:                          # 没画面: 下一段换一条线路
+        sess.fmt = (rec.fmt + 1) % len(FORMATS)
+        sess.switches += 1
+        log.info("[@%s] 下一段改用 %s", u, FORMATS[sess.fmt][0])
+
     if files and want_more:                  # 断流或断线, 但直播还在: 马上接着录
+        sess.fails = 0
         log.info("[@%s] 录制片段结束 (%s), 3 秒后接着录", u,
-                 "断流" if rec.stalled else f"exit {code}")
+                 "没画面" if rec.stalled else f"exit {code}")
+        await asyncio.sleep(3)
+        if sessions.get(u) is sess:
+            await start_recording(u)
+        return
+
+    ended = any("not currently live" in t for t in rec.tail)
+    if not files and want_more and not ended and sess.fails < len(FORMATS) - 1:
+        sess.fails += 1                      # 这一段没录到内容: 换一条线路马上再试
+        sess.fmt = (rec.fmt + 1) % len(FORMATS)
+        log.info("[@%s] 这一段没录到内容, 改用 %s 再试", u, FORMATS[sess.fmt][0])
         await asyncio.sleep(3)
         if sessions.get(u) is sess:
             await start_recording(u)
@@ -414,6 +539,43 @@ async def merge_parts(parts: list[Path], final: Path) -> float:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def stitch_parts(parts: list[Path], tmp: Path) -> tuple[list[Path], float | None, list[str]]:
+    """转换前先用 flv_stitcher 把每个 FLV 片段理顺. 返回: 要转换的文件, 实际录到的画面秒数 (算不出是 None), 说明."""
+    out: list[Path] = []
+    total: float | None = 0.0
+    notes: list[str] = []
+    for i, p in enumerate(parts):
+        plan = None
+        if plan_flv_stitch is not None and p.suffix.lower() == ".flv":
+            try:
+                plan = plan_flv_stitch(p)
+            except OSError as e:
+                notes.append(f"{p.name}: 读不了连接信息 ({e})")
+        dur = plan.report.duration if plan else None
+        if plan is None or dur is None or dur <= 0:
+            total = None
+            out.append(p)
+            continue
+        if total is not None:
+            total += dur
+        r = plan.report
+        if plan.parts > 1 or r.restarts or r.resent_ms:
+            q = tmp / f"stitched_{i}.flv"
+            with open(q, "wb") as fh:
+                write_flv_stitch(p, plan, fh)
+            out.append(q)
+            bits = [f"接上 {r.connections} 段连接"]
+            if r.resent_ms:
+                bits.append(f"去掉重发的 {r.resent_ms / 1000:.0f} 秒")
+            if r.missing_ms:
+                bits.append(f"连接之间漏了 {r.missing_ms / 1000:.0f} 秒")
+            notes.append(f"{p.name}: " + ", ".join(bits))
+        else:
+            out.append(p)
+        notes += [f"{p.name}: {x}" for x in r.problems]
+    return out, total, notes
+
+
 async def finalize(u: str, sess: Session, recovered: bool = False) -> None:
     if sessions.get(u) is sess:
         del sessions[u]
@@ -424,26 +586,60 @@ async def finalize(u: str, sess: Session, recovered: bool = False) -> None:
         return
     final = REC_DIR / f"{u}_{sess.stamp}.mp4"
     log.info("[@%s] 整理录制: %d 个片段 -> %s", u, len(parts), final.name)
-    secs = await merge_parts(parts, final)
+    tmp = final.with_name(final.stem + ".stitch")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    try:
+        work, media, notes = await asyncio.to_thread(stitch_parts, parts, tmp)
+        for n in notes:
+            log.info("[@%s] %s", u, n)
+        secs = await merge_parts(work, final)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if media:                                # 跟原始文件里实际录到的画面比
+        short = 0 < secs < media - max(30.0, 0.05 * media)
+    else:                                    # 算不出来就跟录制时间比
+        short = sess.wall > 120 and 0 < secs < 0.5 * sess.wall
+    sparse = bool(media) and not short and sess.wall > 180 and media < 0.5 * sess.wall
+    log.info("[@%s] 录制 %.0f 秒, 原始文件里画面 %s 秒, 转换出 %.0f 秒", u, sess.wall,
+             f"{media:.0f}" if media else "?", secs)
     head = "整理了上次没处理完的录制: " if recovered else ""
     if secs <= 0:
         names = ", ".join(p.name for p in parts)
         await send_tg(f"{head}@{u} 录制结束, 但转换合并失败. 原始片段保留在 recordings 文件夹, "
                       f"可以用 VLC 或 IINA 播放: {names}")
         return
+    kept: list[Path] = []
     for p in parts:
-        p.unlink(missing_ok=True)
+        if short:                                # 结果明显太短: 原始录像留着, 方便查原因或自己打开看
+            keep = p.with_name(p.name.replace(".raw.", ".原始录像."))
+            os.replace(p, keep)
+            kept.append(keep)
+        else:
+            p.unlink(missing_ok=True)
     size = final.stat().st_size
     how = "已按你的指令停止录制" if sess.stopped_by_user else "直播录制完成"
     dur = "不到 1 分钟" if secs < 60 else f"约 {secs / 60:.0f} 分钟"
     extra = (f"\n中途断流 {len(parts) - 1} 次, 已自动续录并合并成一个文件"
              f" (断流期间的画面没有录到)") if len(parts) > 1 else ""
+    if kept:
+        got = f"原始文件里有约 {media / 60:.0f} 分钟画面" if media else f"这场录了约 {sess.wall / 60:.0f} 分钟"
+        extra += (f"\n注意: {got}, 却只转换出 {secs / 60:.1f} 分钟, 可能出了问题."
+                  f"\n原始录像已保留 (可以用 VLC 或 IINA 打开): " + ", ".join(p.name for p in kept))
+    if sparse:
+        extra += (f"\n提示: 连着录了约 {sess.wall / 60:.0f} 分钟, TikTok 只送来约 {media / 60:.0f} 分钟画面"
+                  + (f", 中间自动换线路 {sess.switches} 次" if sess.switches else "")
+                  + ". 多半是主播网络不好或者线路问题.")
+        log.warning("[@%s] 结果太短, 原始录像已保留: %s", u, ", ".join(p.name for p in kept))
     log.info("[@%s] 录制完成 -> %s (%s)", u, final.name, fmt_size(size))
-    nxt = "\n接下来自动生成中文字幕, 完成后通知你" if subtitles_on(u) else ""
+    nxt = ("\n接下来自动生成中文字幕, 完成后通知你" if subtitles_on(u)
+           else "\n接下来自动上传到 Telegram, 传完删除电脑上的视频" if upload_ready() else "")
     await send_tg(f"{head}@{u} {how}\n视频时长{dur}, 大小 {fmt_size(size)}{extra}\n"
                   f"文件: recordings/{final.name}{nxt}")
     if subtitles_on(u):
         enqueue_subtitle(final)
+    else:
+        enqueue_upload(final, [final], up_caption(final, False))
 
 
 async def recover_leftovers() -> None:
@@ -528,12 +724,17 @@ async def process_subtitle(v: str) -> None:
     out = sub_output(video)
     if code == 0 and out.exists():
         log.info("中文字幕完成: %s (%.0f 分钟)", out.name, minutes)
+        up = upload_ready()
         await send_tg(f"中文字幕版已生成 (用时约 {max(1, round(minutes))} 分钟)\n"
-                      f"文件: recordings/{out.name}")
+                      f"文件: recordings/{out.name}"
+                      + ("\n接下来自动上传到 Telegram, 传完删除电脑上的视频" if up else ""))
+        if up:
+            enqueue_upload(out, [out, video], up_caption(video, True))
     else:
         log.warning("中文字幕失败 (exit %s): %s", code, " | ".join(tail))
         detail = "\n".join(list(tail)[-3:])
         await send_tg(f"{name} 自动加字幕没有完成. 可以稍后把它拖进「阿语字幕」App 再试一次.\n{detail}")
+        enqueue_upload(video, [], up_caption(video, False, " (字幕没做成, 电脑上的视频保留)"))
 
 
 async def subtitle_worker() -> None:
@@ -565,7 +766,152 @@ def subtitle_status() -> str:
         lines.append("目前没有要加字幕的视频.")
     if nosub_set:
         lines.append("录完不加字幕的主播: " + ", ".join("@" + u for u in sorted(nosub_set)))
-    return "\n".join(lines)
+    return "\n".join(lines + upload_status())
+
+
+# ----------------------------------------------------------------------------
+# 自动上传: 做好的视频用你自己的 Telegram 账号传到群里的话题 (tg_upload.py),
+# 传成功才删除电脑上的视频; 失败就隔 15 分钟再试, 最多 3 次. 队列存盘, 重启后接着传.
+# ----------------------------------------------------------------------------
+up_pending: list[dict] = []
+up_current: dict = {}
+up_queue: asyncio.Queue | None = None
+UP_RETRY_AFTER = int(os.getenv("TT_UP_RETRY_AFTER", "900"))
+UP_MAX_TRIES = 3
+
+
+def save_up_pending() -> None:
+    tmp = UP_QUEUE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(up_pending, ensure_ascii=False, indent=2), "utf-8")
+    os.replace(tmp, UP_QUEUE_FILE)
+
+
+def load_up_pending() -> list[dict]:
+    try:
+        data = json.loads(UP_QUEUE_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [x for x in data if isinstance(x, dict) and x.get("file")]
+
+
+def up_caption(video: Path, subbed: bool, note: str = "") -> str:
+    m = re.match(r"(.+)_(\d{8})_(\d{6})$", video.stem.replace("_注音", ""))
+    if m:
+        u, d, t = m.groups()
+        when = f"{d[:4]}-{d[4:6]}-{d[6:]} {t[:2]}:{t[2:4]}"
+    else:
+        u, when = video.stem, ""
+    tag = "#" + re.sub(r"\W", "_", u)
+    return f"[自动上传] @{u} 直播录像 {when}\n{'中文字幕版' if subbed else '原版'}{note}\n{tag}"
+
+
+def enqueue_upload(file: Path, delete: list[Path], caption: str) -> None:
+    if up_queue is None or not upload_ready():
+        return
+    f = str(file)
+    if any(x["file"] == f for x in up_pending):
+        return
+    item = {"file": f, "delete": [str(p) for p in delete], "caption": caption, "tries": 0}
+    up_pending.append(item)
+    save_up_pending()
+    up_queue.put_nowait(item)
+
+
+def _delete_video(p: Path) -> bool:
+    """只删 recordings 文件夹里的 mp4"""
+    try:
+        p = p.resolve()
+        if p.parent != REC_DIR.resolve() or p.suffix.lower() != ".mp4" or not p.exists():
+            return False
+        p.unlink()
+        return True
+    except OSError:
+        return False
+
+
+async def process_upload(item: dict) -> str:
+    f = Path(item["file"])
+    if not f.exists():
+        return "gone"
+    start = time.time()
+    log.info("开始上传到 Telegram: %s", f.name)
+    tail: collections.deque[str] = collections.deque(maxlen=4)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, str(UPLOADER), str(f), "--caption", item["caption"],
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+    up_current.update(name=f.name, start=start, proc=proc, pct="")
+    async for raw in proc.stdout:
+        line = raw.decode("utf-8", "replace").strip()
+        if line:
+            tail.append(line[:200])
+            if line.startswith("上传 "):
+                up_current["pct"] = line.rsplit(" ", 1)[-1]
+    code = await proc.wait()
+    mins = max(1, round((time.time() - start) / 60))
+    if code == 0:
+        gone = [Path(p).name for p in item["delete"] if _delete_video(Path(p))]
+        log.info("上传完成: %s, 删除: %s", f.name, gone)
+        await send_tg(f"已上传到 Telegram (用时约 {mins} 分钟): {f.name}"
+                      + ("\n电脑上的视频已删除" if gone else ""))
+        return "done"
+    item["tries"] = item.get("tries", 0) + 1
+    detail = "\n".join(list(tail)[-2:])
+    log.warning("上传失败 (exit %s, 第 %d 次): %s", code, item["tries"], " | ".join(tail))
+    if item["tries"] < UP_MAX_TRIES:
+        await send_tg(f"{f.name} 上传到 Telegram 失败, {max(1, UP_RETRY_AFTER // 60)} 分钟后自动重试"
+                      f" (第 {item['tries']} 次)\n{detail}")
+        return "retry"
+    await send_tg(f"{f.name} 上传失败 {UP_MAX_TRIES} 次, 先不传了, 视频留在电脑上.\n{detail}")
+    return "failed"
+
+
+async def upload_worker() -> None:
+    while True:
+        item = await up_queue.get()
+        result = "failed"
+        try:
+            result = await process_upload(item)
+        except asyncio.CancelledError:
+            raise                      # 程序退出: 留在队列文件里, 下次启动接着传
+        except Exception as e:
+            log.warning("自动上传出错: %r", e)
+        up_current.clear()
+        if result == "retry":
+            save_up_pending()
+            asyncio.get_running_loop().call_later(UP_RETRY_AFTER, up_queue.put_nowait, item)
+        elif item in up_pending:
+            up_pending.remove(item)
+            save_up_pending()
+
+
+def upload_status() -> list[str]:
+    if not upload_ready():
+        return []
+    out = []
+    if up_current:
+        mins = (time.time() - up_current["start"]) / 60
+        pct = f", {up_current['pct']}" if up_current.get("pct") else ""
+        out.append(f"正在上传到 Telegram: {up_current['name']} (已 {mins:.0f} 分钟{pct})")
+    waiting = [Path(x["file"]).name for x in up_pending if Path(x["file"]).name != up_current.get("name")]
+    if waiting:
+        out.append("等待上传: " + ", ".join(waiting))
+    return out
+
+
+def catch_up_uploads() -> None:
+    """登录Telegram.command 等待重启期间做好的字幕版视频, 也补传"""
+    if not UP_SINCE_FILE.exists():
+        return
+    try:
+        since = float(UP_SINCE_FILE.read_text("utf-8").strip())
+    except (OSError, ValueError):
+        since = time.time()
+    UP_SINCE_FILE.unlink(missing_ok=True)
+    for sub in sorted(REC_DIR.glob("*_注音.mp4")):
+        if sub.stat().st_mtime >= since:
+            raw = sub.with_name(sub.name[:-len("_注音.mp4")] + ".mp4")
+            enqueue_upload(sub, [sub, raw], up_caption(raw, True))
 
 
 # ----------------------------------------------------------------------------
@@ -691,6 +1037,14 @@ async def handle_command(text: str) -> str:
             tag = "  [录制中]" if u in recorders else (f"  [自动录制{plus}]" if u in record_set else "")
             lines.append(f"@{u}  {m.status}{tag}")
         return "\n".join(lines)
+    if action == "uploadhere":
+        return (f"这条指令要发在群里: 先把我 (@{BOT_NAME or 'bot'}) 拉进你的群, 再到要放视频的那个话题里发\n"
+                f"/uploadhere@{BOT_NAME or 'bot用户名'}")
+    if action == "noupload":
+        if UP_TARGET_FILE.exists():
+            UP_TARGET_FILE.unlink()
+            return "已关闭自动上传, 视频会留在电脑上. 想重新开启, 在群里的话题里再发一次 /uploadhere@" + (BOT_NAME or "bot用户名")
+        return "自动上传本来就没开启."
     if action is None:
         return "没看懂这条消息.\n\n" + HELP
     names = extract_names(rest)
@@ -753,12 +1107,57 @@ async def handle_command(text: str) -> str:
     return "\n".join(lines)
 
 
+BOT_NAME = ""
+
+
+async def run_uploader(*args: str, timeout: float = 180) -> tuple[bool, str]:
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, str(UPLOADER), *args, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return False, "超时没有反应"
+    lines = [x for x in out.decode("utf-8", "replace").splitlines() if x.strip()]
+    return proc.returncode == 0, "\n".join(lines[-3:])
+
+
+async def setup_upload_target(msg: dict) -> None:
+    """用户在群里的某个话题发 /uploadhere@bot: 以后视频传到这里."""
+    chat = msg.get("chat", {})
+    if chat.get("type") not in ("group", "supergroup"):
+        await send_tg("请在要放视频的群里 (那个话题里) 发这条指令.")
+        return
+    if not (os.getenv("TG_API_ID") and os.getenv("TG_API_HASH")):
+        await send_tg("还缺 TG_API_ID / TG_API_HASH (在 my.telegram.org 申请, 写进 .env), 暂时不能自动上传.")
+        return
+    topic = msg.get("message_thread_id") if msg.get("is_topic_message") else 1
+    target = {"chat": chat["id"], "topic": topic or 1, "title": chat.get("title", "")}
+    tmp = UP_TARGET_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(target, ensure_ascii=False, indent=2), "utf-8")
+    os.replace(tmp, UP_TARGET_FILE)
+    ok, detail = await run_uploader("--test")
+    if ok:
+        log.info("自动上传位置: %s", target)
+        await send_tg(f"设置好了: 以后做好的视频会自动传到「{target['title']}」的这个话题, "
+                      "传完删除电脑上的视频. 那里应该已经收到一条测试消息.")
+    else:
+        UP_TARGET_FILE.unlink(missing_ok=True)
+        await send_tg(f"设置没成功, 还不会自动上传:\n{detail}")
+
+
 async def tg_loop() -> None:
+    global BOT_NAME
     if not (TG_BOT_TOKEN and TG_CHAT_ID):
         log.warning("没有设置 TG_BOT_TOKEN / TG_CHAT_ID, Telegram 指令不可用")
         return
     offset = None
     async with httpx.AsyncClient(timeout=httpx.Timeout(70.0)) as c:
+        try:
+            BOT_NAME = (await c.get(f"{TG_API}/getMe")).json().get("result", {}).get("username", "")
+        except Exception:
+            pass
         try:   # 跳过启动前积压的旧消息
             r = await c.get(f"{TG_API}/getUpdates", params={"offset": -1, "timeout": 0})
             old = r.json().get("result", [])
@@ -782,6 +1181,12 @@ async def tg_loop() -> None:
                     offset = upd["update_id"] + 1
                     msg = upd.get("message") or {}
                     text = msg.get("text") or ""
+                    if (text and str(msg.get("from", {}).get("id")) == str(TG_CHAT_ID)
+                            and msg.get("chat", {}).get("type") != "private"
+                            and re.match(r"/uploadhere(@\w+)?(\s|$)", text.strip(), re.I)):
+                        log.info("Telegram 群里的指令: %s", text)
+                        await setup_upload_target(msg)
+                        continue
                     if str(msg.get("chat", {}).get("id")) == str(TG_CHAT_ID) and text:
                         log.info("Telegram 指令: %s", text)
                         try:
@@ -807,6 +1212,15 @@ async def main() -> None:
             sub_pending.append(v)
             sub_queue.put_nowait(v)
     save_sub_pending()
+    global up_queue
+    up_queue = asyncio.Queue()
+    if upload_ready():
+        for x in load_up_pending():                   # 上次没传完的
+            if Path(x["file"]).exists():
+                up_pending.append(x)
+                up_queue.put_nowait(x)
+        save_up_pending()
+        catch_up_uploads()
     loop = asyncio.get_running_loop()
     me = asyncio.current_task()
     for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -820,10 +1234,12 @@ async def main() -> None:
              SUB_RUN or "没找到阿语字幕程序")
     await send_tg(f"监控已启动, 正在盯 {len(monitors)} 个主播"
                   + (f", 其中 {len(record_set)} 个开启了自动录制" if record_set else "") + ".\n"
-                  "发 /list 看名单, /add 用户名 添加, /del 用户名 删除, /rec 用户名 开启录制.")
+                  "发 /list 看名单, /add 用户名 添加, /del 用户名 删除, /rec 用户名 开启录制."
+                  + ("\n做好的视频会自动传到 Telegram, 传完删除电脑上的视频." if upload_ready() else ""))
     asyncio.create_task(recover_leftovers())
     if SUB_RUN:
         asyncio.create_task(subtitle_worker())
+    asyncio.create_task(upload_worker())        # 随时可能用 /uploadhere 开启上传
     try:
         await asyncio.gather(poll_loop(), tg_loop())
     finally:
@@ -831,6 +1247,12 @@ async def main() -> None:
         if sp is not None and sp.returncode is None:
             try:
                 os.killpg(sp.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        up = up_current.get("proc")             # 退出时停掉正在进行的上传, 下次启动重新传
+        if up is not None and up.returncode is None:
+            try:
+                os.killpg(up.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
                 pass
         for rec in list(recorders.values()):    # 退出时让录制程序保存文件后结束

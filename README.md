@@ -12,6 +12,7 @@ A self-hosted pipeline on macOS. It sends a Telegram alert when chosen TikTok cr
 2. **Remote control:** the list is managed by sending commands to the Telegram bot (`/add`, `/del`, `/rec` …), so no files need editing and no restart is needed.
 3. **Recording:** records selected creators automatically. A recording survives dropped or frozen connections, and the pieces are merged into one clean MP4.
 4. **Subtitles:** each finished recording is transcribed (Arabic), translated (Chinese) and subtitled on the Mac itself. The Telegram bot reports when the video is ready.
+5. **Upload:** the finished video is uploaded by the bot to a chosen topic in a Telegram group (up to 2 GB per file; longer videos are split), then the local copies are removed.
 
 ```mermaid
 flowchart LR
@@ -26,6 +27,7 @@ flowchart LR
     G --> H[Context-aware translation<br/>local LLM via Ollama]
     H --> I[ASS subtitles<br/>Chinese + romanised Arabic]
     I --> J[Video with burned-in subtitles]
+    J -->|bot upload via MTProto| U[Telegram group topic]
     J -->|done| T
 ```
 
@@ -36,11 +38,13 @@ flowchart LR
 | Problem | What was done |
 |---|---|
 | **Missed or duplicate alerts** | Offline status needs 3 consecutive checks (debounce). Creators who are live when the notifier restarts get a new alert. Alerts are retried until delivered. Messages are sent as plain text, because Markdown mode broke on usernames containing `_`. |
-| **Recordings cut short or frozen** | A watchdog restarts the current part if the file grows by less than 32 KB in 60 s. While the creator is still live, a new part starts 3 s after a drop. Parts left over from a crash are recovered at startup. Recording does not start when disk space is low. |
+| **Recordings cut short or frozen** | The watchdog reads the FLV as it is written and counts new audio/video frames. Counting bytes is not enough: a stream once kept sending data with no frames for 33 minutes. After 60 s without frames, the part is restarted on the next source: original FLV → other-quality FLV → HLS. A source that returns nothing is skipped the same way. Parts left over from a crash are recovered at startup. Recording does not start when disk space is low. |
+| **Reconnect artefacts in FLV** | Before conversion, each raw FLV is passed through `flv_stitcher.py` (from [Michele0303/tiktok-live-recorder](https://github.com/Michele0303/tiktok-live-recorder), MIT). It joins connections appended to one file, drops resent seconds and continues restarted timestamps. It also reports how many seconds of picture the file really holds. If the converted video is shorter than that, the original is kept and a warning is sent. |
 | **"Cannot Decode" on export** | Streams change resolution mid-broadcast (for example 720×1280 → 360×654). Each part is re-encoded to a fixed frame size, constant frame rate and 48 kHz AAC before concatenation. |
 | **Subtitles drifting ~14 s out of sync** | Root cause: live AAC audio drops packets. Decoders that close up the gaps turned a 506.3 s stream into 492.7 s of audio, so every timestamp after a gap was early. Fixed with `aresample=async=1:first_pts=0`, which fills the gaps with silence, both when merging and before speech recognition. Verified by comparing word timestamps with voice-activity detection. |
 | **Translation errors** | Before translating, the model summarises each scene in one line. Each batch is translated with 6 lines of context before and 3 after. The model repeats each line's first Arabic word, so a line paired with the wrong translation is caught and translated again on its own. Dialect glossary and name tables are included only when those words appear. Automatic checks re-translate lines where insults were softened or where vague verbs (e.g. 搞) gave the wrong meaning. |
-| **Crashes during long jobs** | Subtitle jobs are saved to a JSON queue and resume after a restart. Child processes are stopped cleanly on shutdown. |
+| **Crashes during long jobs** | Subtitle and upload jobs are saved to JSON queues and resume after a restart. Child processes are stopped cleanly on shutdown. |
+| **Large uploads** | The Bot HTTP API caps files at 50 MB. Uploads therefore go through MTProto (Telethon) as the bot, which allows 2 GB per file, so no personal account login is needed. Larger files are split without re-encoding. Failed uploads are retried, and local files are deleted only after a successful upload. |
 | **macOS background service** | A `launchd` agent failed with exit code 78 because macOS privacy controls (TCC) block access to `~/Downloads`. It was replaced by a Login Item. `caffeinate` keeps the Mac awake while recording. |
 
 **Privacy:** speech recognition and translation run on the Mac. Nothing goes to cloud AI services; only Telegram messages leave the machine. The bot token lives in `.env`, which is never committed. The bot only accepts commands from the configured chat ID.
@@ -53,6 +57,7 @@ flowchart LR
 - **yt-dlp + ffmpeg** (`imageio-ffmpeg`): recording, normalising and concatenating.
 - **mlx-whisper** (Whisper large-v3 on Apple Silicon): Arabic speech recognition with word timestamps.
 - **Ollama** with a local model (default `gemma4:12b`): translation and romanisation.
+- **Telethon** (MTProto): uploads as the bot.
 - **ASS subtitles + ffmpeg/libass:** burned-in subtitles. Each line shows romanised Arabic above the Chinese translation.
 - **Bash + AppleScript:** the drag-and-drop subtitle app and the launchers.
 
@@ -62,7 +67,9 @@ flowchart LR
 
 ```
 notifier/
-  tiktok_live_notifier.py   alerts, Telegram commands, recording, subtitle queue
+  tiktok_live_notifier.py   alerts, Telegram commands, recording, subtitle and upload queues
+  tg_upload.py              uploads a video to the chosen group topic as the bot (splits > 2 GB)
+  flv_stitcher.py           joins reconnects inside a raw FLV (third-party, MIT, see credits)
   start-notifier.command    launcher (reads .env); add to Login Items
   .env.example              Telegram bot token + chat ID
   requirements.txt
@@ -100,6 +107,10 @@ chmod +x start-notifier.command
 ```
 To start it at login, add `start-notifier.command` under *System Settings → General → Login Items*. Then send `/add <username>` to the bot.
 
+**Automatic upload (optional)**
+- Get an `api_id` and `api_hash` at <https://my.telegram.org> and add them to `.env` as `TG_API_ID` / `TG_API_HASH`.
+- Add the bot to your group, then send `/uploadhere@<botname>` in the topic where videos should go. The bot posts a test message there.
+
 **3. Subtitles (optional)**
 ```bash
 brew install ollama
@@ -119,12 +130,14 @@ Put a CJK font in `subtitles/fonts/` (see the README there). Recordings are subt
 | `/rec user` · `/norec user` | turn automatic recording on or off for a creator |
 | `/sub` | show subtitle queue progress |
 | `/nosub user` · `/sub user` | skip subtitles for a creator / turn them back on |
+| `/uploadhere@<botname>` (in a group topic) · `/noupload` | upload finished videos to that topic / stop uploading |
 
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `TG_BOT_TOKEN`, `TG_CHAT_ID` | (none) | Telegram bot and the only chat allowed to send commands |
+| `TG_API_ID`, `TG_API_HASH` | (none) | from my.telegram.org; needed only for automatic upload |
 | `TT_POLL_INTERVAL` | `60` | seconds between checks |
 | `TT_OFFLINE_CONFIRM` | `3` | consecutive "offline" checks before a creator counts as offline |
 | `SUBTITLE_RUN` | auto | path to `subtitles/run.sh` if it is not found automatically |
@@ -146,6 +159,10 @@ For personal viewing only. Respect creators and TikTok's Terms of Service, and d
 ## About this project
 
 Designed, tested and run day to day by me, on real streams on my own Mac. I wrote the code with an AI coding assistant (Claude). Debugging the live-stream problems above was done together, using logs and measurements from real recordings.
+
+## Credits
+
+- `notifier/flv_stitcher.py` is taken unchanged from [Michele0303/tiktok-live-recorder](https://github.com/Michele0303/tiktok-live-recorder), MIT licence, © 2023 Michele. Its licence notice is kept at the top of the file. The idea of trying other CDN/quality sources when a stream stalls also comes from that project.
 
 ## Licence
 

@@ -24,3 +24,13 @@ __pycache__/
 subtitles/fonts/*.ttc
 subtitles/fonts/*.ttf
 subtitles/fonts/*.otf
+# upload / runtime state
+*.session
+*.session-journal
+upload_target.json
+upload_queue.json
+upload_since.txt
+notifier.log*
+*.原始录像.*
+*.stitch/
+*.merging/
