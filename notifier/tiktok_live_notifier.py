@@ -31,6 +31,7 @@ from pathlib import Path
 
 import httpx
 from TikTokLive import TikTokLiveClient
+from TikTokLive.client.web.routes.fetch_room_id_api import FetchRoomIdAPIRoute
 
 try:                                             # 同文件夹里的 flv_stitcher.py (MIT, 见文件开头)
     from flv_stitcher import _is_media, plan_flv_stitch, write_flv_stitch
@@ -56,6 +57,7 @@ RECORD_FILE = HERE / "record.json"
 REC_DIR = HERE / "recordings"
 MIN_FREE_GB = 5                    # 硬盘剩余少于这个数就不录
 REC_RETRY_AFTER = 600              # 录制启动失败后, 隔多久再试(秒)
+ROOM_FRESH = 30                    # 查开播的回答里带的直播流地址, 这么多秒内直接用
 REC_RETRY_SOON = 60                # TikTok 没回答 (临时拒绝) 而主播还在播: 隔这么久就再试
 NIGHT_FILE = HERE / "night.json"   # 夜里几点到几点做重活, 用 /night 设置
 NOSUB_FILE = HERE / "nosub.json"
@@ -158,6 +160,13 @@ class Monitor:
         self.offline_streak = 0
         self.status = "未查询"
         self.lock = asyncio.Lock()
+        self.room: tuple[float, dict] = (0.0, {})      # 最近一次 TikTok 的回答: (时间, data)
+
+    async def ask(self) -> dict:
+        """问一次 TikTok. 同一个回答里既有「在不在播」, 也有直播流地址."""
+        d = (await FetchRoomIdAPIRoute.fetch_user_room_data(self.client.web, self.username))["data"]
+        self.room = (time.time(), d)
+        return d
 
 
 class Recording:
@@ -275,21 +284,20 @@ FORMATS = [
     ("yt-dlp HLS", "ytdlp", "best[protocol^=m3u8]/best"),
 ]
 FETCHER = HERE / "flv_fetch.py"
-_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 _QUALITY = ["origin", "uhd_60", "uhd", "hd_60", "hd", "sd", "ld"]
 
 
 async def stream_urls(u: str) -> tuple[int | None, list[tuple[str, str]]]:
     """问 TikTok 要直播的 FLV 地址. 返回 (状态: 2=在直播, 4=没直播, None=没问到, [(说明, 地址), ...] 画质从高到低)"""
-    for wait in (2, 4, 6, None):             # TikTok 有时临时拒绝 (HTTP 403, 空内容), 隔几秒再问就有
+    mon = monitors.get(u) or Monitor(u)
+    asked, d = mon.room
+    mon.room = (0.0, {})                     # 一个回答只用一次; 断流后再来, 要问新的
+    if time.time() - asked < ROOM_FRESH and parse_room(d)[1]:
+        return parse_room(d)                 # 刚查过开播, 直接用那次的地址, 不再多问
+    for wait in (2, 4, 6, None):             # TikTok 有时临时拒绝 (HTTP 403, 空内容), 隔几秒再问
         try:
-            async with httpx.AsyncClient(timeout=15, headers={"User-Agent": _UA}) as c:
-                r = await c.get("https://www.tiktok.com/api-live/user/room",
-                                params={"aid": "1988", "sourceType": "54", "uniqueId": u})
-            if r.status_code != 200 or not r.content:
-                raise ValueError(f"HTTP {r.status_code}, {len(r.content)} 字节")
-            d = r.json().get("data") or {}
+            d = await mon.ask()
+            mon.room = (0.0, {})
             break
         except Exception as e:
             log.warning("[@%s] 直连地址没问到: %r%s", u, e, f", {wait} 秒后再问" if wait else "")
@@ -1190,7 +1198,7 @@ SPREAD = 0.7                       # 每个主播错开这么多秒再查, 一�
 async def check(mon: Monitor, delay: float = 0):
     try:
         await asyncio.sleep(delay)
-        return mon, await mon.client.is_live(), None
+        return mon, (await mon.ask())["liveRoom"]["status"] != 4, None
     except Exception as e:
         return mon, None, e
 
@@ -1237,8 +1245,9 @@ async def handle_result(mon: Monitor, is_live, err) -> None:
 
 async def poll_loop() -> None:
     while True:
-        results = await asyncio.gather(*(check(m, i * SPREAD) for i, m in enumerate(list(monitors.values()))))
-        for mon, is_live, err in results:
+        todo = [check(m, i * SPREAD) for i, m in enumerate(list(monitors.values()))]
+        for done in asyncio.as_completed(todo):         # 查到一个处理一个, 直播流地址还新鲜
+            mon, is_live, err = await done
             if monitors.get(mon.username) is mon:      # 期间被删除的跳过
                 await handle_result(mon, is_live, err)
         await asyncio.sleep(POLL_INTERVAL)
