@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import json
 import logging
 import os
@@ -39,6 +40,11 @@ except ImportError:                              # 缺了它也能录, 只是不
     def _is_media(tag_type, body):
         return tag_type in (8, 9) and len(body) > 2
 
+try:
+    from flv_timeline import retime
+except ImportError:
+    retime = None
+
 POLL_INTERVAL = int(os.getenv("TT_POLL_INTERVAL", "60"))     # 每轮间隔(秒)
 OFFLINE_CONFIRM = int(os.getenv("TT_OFFLINE_CONFIRM", "3"))  # 连续几次未开播才算下播
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
@@ -50,6 +56,8 @@ RECORD_FILE = HERE / "record.json"
 REC_DIR = HERE / "recordings"
 MIN_FREE_GB = 5                    # 硬盘剩余少于这个数就不录
 REC_RETRY_AFTER = 600              # 录制启动失败后, 隔多久再试(秒)
+REC_RETRY_SOON = 60                # TikTok 没回答 (临时拒绝) 而主播还在播: 隔这么久就再试
+NIGHT_FILE = HERE / "night.json"   # 夜里几点到几点做重活, 用 /night 设置
 NOSUB_FILE = HERE / "nosub.json"
 SUB_QUEUE_FILE = HERE / "subtitle_queue.json"
 SUB_HINT = os.getenv("SUBTITLE_HINT", "TikTok 直播, 主播在和观众聊天")
@@ -107,10 +115,12 @@ HELP = ("管理主播的指令:\n"
         "某人录完不加字幕:  /nosub 用户名  (恢复: /sub 用户名)\n"
         "自动上传到群里的话题: 在那个话题里发 /uploadhere@bot用户名  (关闭: /noupload)\n"
         "上传时打的标签:  /tag 用户名 标签  (例如 /tag tom 汤姆; 只发 /tag 看全部)\n"
+        "夜里再转换和加字幕:  /night 02:00 09:00  (马上做: /night now; 不分时间: /night off)\n"
         "也可以直接发 +用户名 或 -用户名; 一次可写多个, 用空格隔开; "
         "发 tiktok.com/@用户名 的主页链接也行.")
 
 CMDS = [
+    ("night", ["/night", "夜里"]),
     ("noupload", ["/noupload", "关闭上传", "不上传"]),
     ("uploadhere", ["/uploadhere"]),
     ("tag", ["/tag", "标签"]),
@@ -272,14 +282,20 @@ _QUALITY = ["origin", "uhd_60", "uhd", "hd_60", "hd", "sd", "ld"]
 
 async def stream_urls(u: str) -> tuple[int | None, list[tuple[str, str]]]:
     """问 TikTok 要直播的 FLV 地址. 返回 (状态: 2=在直播, 4=没直播, None=没问到, [(说明, 地址), ...] 画质从高到低)"""
-    try:
-        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": _UA}) as c:
-            r = await c.get("https://www.tiktok.com/api-live/user/room",
-                            params={"aid": "1988", "sourceType": "54", "uniqueId": u})
-        d = r.json().get("data") or {}
-    except Exception as e:
-        log.warning("[@%s] 直连地址没问到: %r", u, e)
-        return None, []
+    for wait in (2, 4, 6, None):             # TikTok 有时临时拒绝 (HTTP 403, 空内容), 隔几秒再问就有
+        try:
+            async with httpx.AsyncClient(timeout=15, headers={"User-Agent": _UA}) as c:
+                r = await c.get("https://www.tiktok.com/api-live/user/room",
+                                params={"aid": "1988", "sourceType": "54", "uniqueId": u})
+            if r.status_code != 200 or not r.content:
+                raise ValueError(f"HTTP {r.status_code}, {len(r.content)} 字节")
+            d = r.json().get("data") or {}
+            break
+        except Exception as e:
+            log.warning("[@%s] 直连地址没问到: %r%s", u, e, f", {wait} 秒后再问" if wait else "")
+            if wait is None:
+                return None, []
+            await asyncio.sleep(wait)
     return parse_room(d)
 
 
@@ -345,7 +361,6 @@ async def start_recording(u: str) -> None:
     sess.count += 1
     base = REC_DIR / f"{u}_{sess.stamp}_part{sess.count}"
     label, kind, _ = FORMATS[sess.fmt % len(FORMATS)]
-    sess.api_status = None
     if kind == "direct":
         sess.api_status, urls = await stream_urls(u)
         label = f"{label}, {urls[0][0]}" if urls else f"{label}, 没拿到地址 (状态 {sess.api_status})"
@@ -479,7 +494,7 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
              " | ".join(list(rec.tail)[-3:])[:400])
     stopped = rec.stopped_by_user or sess.stopped_by_user
     mon = monitors.get(u)
-    want_more = (u in record_set and not stopped and mon is not None and mon.status == "直播中")
+    want_more = (u in record_set and not stopped and mon is not None and mon.status in ("直播中", "查询失败"))
 
     if rec.stalled:                          # 没画面: 下一段换一条线路
         sess.fmt = (rec.fmt + 1) % len(FORMATS)
@@ -512,12 +527,13 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
             rec_retry_at[u] = time.time() + 120
             log.info("[@%s] TikTok 接口显示已经下播, 不录了", u)
             return
-        rec_retry_at[u] = time.time() + REC_RETRY_AFTER
+        soon = sess.api_status in (None, 2)          # 没问到, 或者 TikTok 说在播: 很快再试
+        rec_retry_at[u] = time.time() + (REC_RETRY_SOON if soon else REC_RETRY_AFTER)
         log.warning("[@%s] 录制失败 (exit %s): %s", u, code, " | ".join(rec.tail))
         if u not in rec_warned:
             rec_warned.add(u)
             detail = "\n".join(list(rec.tail)[-3:])[:600]
-            await send_tg(f"@{u} 录制没能开始, 10 分钟后会再试.\n{detail}")
+            await send_tg(f"@{u} 录制没能开始, {'1 分钟后再试, 录上之前会一直试' if soon else '10 分钟后会再试'}.\n{detail}")
         return
 
     if not stopped and not files:            # 续录失败 (通常是已经下播), 稍后再允许重试
@@ -525,9 +541,117 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
     await finalize(u, sess)
 
 
+# ----------------------------------------------------------------------------
+# 夜里再做重活: 转换和加字幕很吃电脑. 白天只录制, 到了设定的时间再一个一个做.
+# 队列就是硬盘上的文件 (原始片段 + subtitle_queue.json), 程序重启也不会丢.
+# ----------------------------------------------------------------------------
+night: dict = {"on": False, "start": "02:00", "end": "09:00"}
+heavy_now = False                           # 发了 /night now: 先不管时间, 把排队的做完
+heavy_lock = asyncio.Lock()                 # 转换和加字幕一次只做一件
+heavy_waiting: dict[str, str] = {}          # 还在等的: 文件名 -> 在等什么
+TIME = re.compile(r"(\d{1,2})(?:[:：点](\d{1,2})?)?")
+
+
+def load_night() -> None:
+    try:
+        d = json.loads(NIGHT_FILE.read_text("utf-8"))
+        night.update({k: d[k] for k in night if k in d})
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def save_night() -> None:
+    tmp = NIGHT_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(night), "utf-8")
+    os.replace(tmp, NIGHT_FILE)
+
+
+def _minutes(hhmm: str) -> int:
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def may_start(need: float = 0, now: datetime | None = None) -> bool:
+    """现在能不能开始一件要 need 分钟的重活. 快到结束时间、做不完的, 留到第二天夜里."""
+    if not night["on"] or heavy_now:
+        return True
+    now = now or datetime.now()
+    start, end = _minutes(night["start"]), _minutes(night["end"])
+    length = (end - start) % 1440 or 1440
+    gone = (now.hour * 60 + now.minute - start) % 1440
+    # 比整个夜晚还长的活, 只能在刚开始的时候做
+    return gone < length and (need <= length - gone or (need > length and gone < 60))
+
+
+@contextlib.asynccontextmanager
+async def heavy(name: str, what: str, need: float = 0):
+    """排队等到可以做重活, 一次只放一件进来."""
+    heavy_waiting[name] = what
+    try:
+        while True:
+            while not may_start(need):
+                await asyncio.sleep(20)
+            await heavy_lock.acquire()
+            if may_start(need):              # 排到的时候可能已经过了结束时间
+                break
+            heavy_lock.release()
+    finally:
+        heavy_waiting.pop(name, None)
+    try:
+        yield
+    finally:
+        heavy_lock.release()
+
+
+def night_text() -> str:
+    if not night["on"]:
+        return "现在是: 录完马上转换和加字幕. 想改成夜里做, 发 /night 02:00 09:00"
+    return (f"现在是: 每天 {night['start']} 到 {night['end']} 才转换、加字幕、上传, 其他时间只录制."
+            + (" (已发 /night now, 正在提前做)" if heavy_now else "")
+            + "\n改时间: /night 01:00 08:00   马上开始做: /night now   不分时间: /night off")
+
+
+def set_night(rest: str) -> str:
+    global heavy_now
+    word = rest.strip().lower()
+    if word in ("", "status"):
+        return night_text()
+    if word in ("now", "马上", "现在"):
+        heavy_now = True
+        return "好, 现在就开始做排队的转换和字幕. 全部做完后恢复夜里的时间."
+    if word in ("off", "关闭", "关"):
+        night["on"] = False
+    elif word in ("on", "开启", "开"):
+        night["on"], heavy_now = True, False
+    else:
+        got = TIME.findall(word)
+        times = [(int(h), int(m or 0)) for h, m in got]
+        if len(times) != 2 or any(h > 23 or m > 59 for h, m in times) or times[0] == times[1]:
+            return "没看懂时间. 例子: /night 02:00 09:00"
+        night["start"], night["end"] = (f"{h:02}:{m:02}" for h, m in times)
+        night["on"], heavy_now = True, False
+    save_night()
+    return night_text()
+
+
+async def night_watch() -> None:
+    """/night now 的那一批全部做完后, 恢复按时间做."""
+    global heavy_now
+    idle = 0
+    while True:
+        await asyncio.sleep(20)
+        busy = heavy_waiting or heavy_lock.locked() or sub_pending
+        idle = 0 if busy else idle + 1
+        if heavy_now and idle >= 3:
+            heavy_now = False
+            if night["on"]:
+                await send_tg("排队的都做完了, 恢复成夜里再做.")
+
+
 async def run_ffmpeg(args: list[str]) -> tuple[int, str]:
+    low = ["nice", "-n", "10"] if shutil.which("nice") else []      # 别跟你正在用的软件抢电脑
     p = await asyncio.create_subprocess_exec(
-        FFMPEG, "-y", "-hide_banner", "-nostdin", *args,
+        *low, FFMPEG, "-y", "-hide_banner", "-nostdin", *args,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     _, err = await p.communicate()
     return p.returncode, err.decode("utf-8", "replace")
@@ -535,7 +659,7 @@ async def run_ffmpeg(args: list[str]) -> tuple[int, str]:
 
 async def probe(path: Path) -> dict:
     _, err = await run_ffmpeg(["-i", str(path)])
-    info = {"w": 0, "h": 0, "fps": 0.0, "audio": "Audio:" in err, "video": "Video:" in err, "dur": 0.0}
+    info = {"w": 0, "h": 0, "fps": 0.0, "audio": "Audio:" in err, "hevc": "Video: hevc" in err, "video": "Video:" in err, "dur": 0.0}
     m = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", err)
     if m:
         info["w"], info["h"] = int(m.group(1)), int(m.group(2))
@@ -566,7 +690,7 @@ def frame_size(w: int, h: int) -> tuple[int, int]:
     return max(2, round(w * k / 2) * 2), max(2, round(h * k / 2) * 2)
 
 
-async def merge_parts(parts: list[Path], final: Path) -> float:
+async def merge_parts(parts: list[Path], final: Path, facts: dict | None = None) -> float:
     """把片段转成统一分辨率的 H.264/AAC 并合并. 成功返回时长(秒), 失败返回 0."""
     if not FFMPEG:
         return 0.0
@@ -575,9 +699,25 @@ async def merge_parts(parts: list[Path], final: Path) -> float:
     if not pairs:
         return 0.0
     first = next((i for _, i in pairs if i["w"] and i["h"]), {"w": 720, "h": 1280})
+    facts = facts or {}
+    only = pairs[0] if len(pairs) == 1 and len(parts) == 1 else None
+    if only and only[1]["audio"] and facts.get(only[0], {}).get("plain"):
+        # 一整段、中途没换画面形状: 画面原样保存, 一点画质都不丢, 也几乎不占电脑. 声音补齐空隙
+        rc, err = await run_ffmpeg(["-loglevel", "error", "-i", str(only[0]), "-map", "0:v:0", "-map", "0:a:0",
+                                    "-c:v", "copy", *(["-tag:v", "hvc1"] if only[1]["hevc"] else []),
+                                    "-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "128k",
+                                    "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(final)])
+        done = await probe(final) if rc == 0 and final.exists() else {"dur": 0}
+        want = facts[only[0]]["seconds"]
+        if done["dur"] and abs(done["dur"] - want) < max(5, want * 0.02):
+            log.info("画面原样保存, 没有重新压缩")
+            return done["dur"]
+        log.warning("不能原样保存, 改为重新压缩: %s", err.strip()[-200:])
+        final.unlink(missing_ok=True)
     w, h = await main_size([p for p, _ in pairs])
     W, H = frame_size(w or first["w"], h or first["h"])
-    fps = round(first.get("fps") or 30)
+    # 帧率按整场里流畅的时候算; 只看开头的话, 刚开播卡的时候会算低
+    fps = round(max((facts.get(p, {}).get("fps", 0) for p, _ in pairs), default=0) or first.get("fps") or 30)
     fps = min(30, max(10, fps))
     vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
           f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1")
@@ -599,8 +739,8 @@ async def merge_parts(parts: list[Path], final: Path) -> float:
                              "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                              "-movflags", "+faststart"]
             ok = False
-            # crf 12: 几乎无损. 后面压字幕还要再编码一次, 这一步先丢细节, 后面就补不回来了
-            for enc in (["-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-pix_fmt", "yuv420p"],
+            # crf 16: 肉眼看不出损失, 再低只是文件变大、更吃电脑. 后面压字幕还要再编码一次, 这一步先丢细节, 后面就补不回来了
+            for enc in (["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p"],
                         ["-c:v", "h264_videotoolbox", "-b:v", "12M", "-pix_fmt", "yuv420p"]):
                 rc, err = await run_ffmpeg(src + common + enc + [str(out)])
                 if rc == 0 and out.exists() and out.stat().st_size > 0:
@@ -625,8 +765,9 @@ async def merge_parts(parts: list[Path], final: Path) -> float:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def stitch_parts(parts: list[Path], tmp: Path) -> tuple[list[Path], float | None, list[str]]:
-    """转换前先用 flv_stitcher 把每个 FLV 片段理顺. 返回: 要转换的文件, 实际录到的画面秒数 (算不出是 None), 说明."""
+def stitch_parts(parts: list[Path], tmp: Path) -> tuple[list[Path], float | None, list[str], dict]:
+    """转换前先用 flv_stitcher 把每个 FLV 片段理顺. 返回: 要转换的文件, 实际录到的画面秒数 (算不出是 None), 说明, 每个文件的情况 (帧率、能不能原样保存)."""
+    facts: dict[Path, dict] = {}
     out: list[Path] = []
     total: float | None = 0.0
     notes: list[str] = []
@@ -642,8 +783,6 @@ def stitch_parts(parts: list[Path], tmp: Path) -> tuple[list[Path], float | None
             total = None
             out.append(p)
             continue
-        if total is not None:
-            total += dur
         r = plan.report
         if plan.parts > 1 or r.restarts or r.resent_ms:
             q = tmp / f"stitched_{i}.flv"
@@ -659,7 +798,20 @@ def stitch_parts(parts: list[Path], tmp: Path) -> tuple[list[Path], float | None
         else:
             out.append(p)
         notes += [f"{p.name}: {x}" for x in r.problems]
-    return out, total, notes
+        if retime is not None:
+            line = retime(out[-1])
+            if line.jumps:                       # 时间戳突然往前跳: 压掉, 不然会变成很长的定格画面
+                q = tmp / f"retimed_{i}.flv"
+                with open(q, "wb") as fh:
+                    line = retime(out[-1], fh)
+                notes.append(f"{p.name}: 去掉了 {line.jumps} 处空档, 共 {line.removed:.0f} 秒")
+                out[-1] = q
+            dur = line.seconds or dur
+            facts[out[-1]] = {"fps": line.fps, "seconds": line.seconds,
+                              "plain": plan.video_setups == 1 and not line.backwards and not r.problems}
+        if total is not None:
+            total += dur
+    return out, total, notes, facts
 
 
 async def finalize(u: str, sess: Session, recovered: bool = False) -> None:
@@ -671,15 +823,29 @@ async def finalize(u: str, sess: Session, recovered: bool = False) -> None:
             await send_tg(f"@{u} 的录制已停止 (还没录到内容)")
         return
     final = REC_DIR / f"{u}_{sess.stamp}.mp4"
+    size = sum(p.stat().st_size for p in parts)
+    need = size / 60e6                       # 粗略估计要几分钟
+    if not may_start(need):
+        log.info("[@%s] 录完了 (%s), 等到 %s 再转换和加字幕", u, fmt_size(size), night["start"])
+        if not recovered:
+            await send_tg(f"@{u} 录制结束, 已保存 ({fmt_size(size)}).\n"
+                          f"今晚 {night['start']} 开始转换、加字幕、上传. 想马上做就发 /night now")
+    if final.name in heavy_waiting:          # 已经在排队了, 不重复做
+        return
+    async with heavy(final.name, "转换", need):
+        await finalize_now(u, sess, parts, final, recovered)
+
+
+async def finalize_now(u: str, sess: Session, parts: list[Path], final: Path, recovered: bool) -> None:
     log.info("[@%s] 整理录制: %d 个片段 -> %s", u, len(parts), final.name)
     tmp = final.with_name(final.stem + ".stitch")
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
     try:
-        work, media, notes = await asyncio.to_thread(stitch_parts, parts, tmp)
+        work, media, notes, facts = await asyncio.to_thread(stitch_parts, parts, tmp)
         for n in notes:
             log.info("[@%s] %s", u, n)
-        secs = await merge_parts(work, final)
+        secs = await merge_parts(work, final, facts)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if media:                                # 跟原始文件里实际录到的画面比
@@ -732,10 +898,18 @@ async def recover_leftovers() -> None:
     """上次程序退出时没整理完的原始片段, 启动时补做."""
     if not REC_DIR.exists():
         return
+    fresh = [p for p in REC_DIR.glob("*.raw.*") if time.time() - p.stat().st_mtime < 120]
+    old = [p for p in REC_DIR.glob("*.raw.*") if p not in fresh]
+    await _recover(old)
+    if fresh:                                # 刚写过的可能还在写, 过两分钟大小没变再做
+        sizes = {p: p.stat().st_size for p in fresh}
+        await asyncio.sleep(130)
+        await _recover([p for p in fresh if p.exists() and p.stat().st_size == sizes[p]])
+
+
+async def _recover(files: list[Path]) -> None:
     groups: dict[str, list[Path]] = {}
-    for p in REC_DIR.glob("*.raw.*"):
-        if time.time() - p.stat().st_mtime < 120:      # 可能还在写入
-            continue
+    for p in files:
         key = re.sub(r"(_part\d+)?\.raw\..*$", "", p.name)
         groups.setdefault(key, []).append(p)
 
@@ -750,7 +924,7 @@ async def recover_leftovers() -> None:
         u = bits[0]
         sess = Session(u, stamp=f"{bits[1]}_{bits[2]}")
         sess.parts = sorted(parts, key=part_no)
-        await finalize(u, sess, recovered=True)
+        asyncio.create_task(finalize(u, sess, recovered=True))
 
 
 # ----------------------------------------------------------------------------
@@ -795,7 +969,7 @@ async def process_subtitle(v: str) -> None:
     tail: collections.deque[str] = collections.deque(maxlen=6)
     with open(logdir / f"{video.stem}_自动字幕.log", "w", encoding="utf-8") as logf:
         proc = await asyncio.create_subprocess_exec(
-            "bash", SUB_RUN, "--hint", SUB_HINT, v,
+            *(["nice", "-n", "10"] if shutil.which("nice") else []), "bash", SUB_RUN, "--hint", SUB_HINT, v,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         sub_current.update(name=name, start=start, proc=proc)
@@ -827,7 +1001,9 @@ async def subtitle_worker() -> None:
     while True:
         v = await sub_queue.get()
         try:
-            await process_subtitle(v)
+            need = (await probe(Path(v)))["dur"] / 60 if Path(v).exists() and FFMPEG else 0
+            async with heavy(Path(v).name, "加字幕", need):          # 一分钟视频大约要一分钟
+                await process_subtitle(v)
         except asyncio.CancelledError:
             raise                      # 程序退出: 留在队列文件里, 下次启动接着做
         except Exception as e:
@@ -848,8 +1024,13 @@ def subtitle_status() -> str:
     waiting = [Path(v).name for v in sub_pending if Path(v).name != sub_current.get("name")]
     if waiting:
         lines.append("排队中: " + ", ".join(waiting))
+    todo = [f"{n} ({w})" for n, w in heavy_waiting.items() if Path(n).name not in waiting]
+    if todo:
+        lines.append("等着做: " + ", ".join(todo))
     if not lines:
         lines.append("目前没有要加字幕的视频.")
+    if night["on"]:
+        lines.append(night_text().splitlines()[0])
     if nosub_set:
         lines.append("录完不加字幕的主播: " + ", ".join("@" + u for u in sorted(nosub_set)))
     return "\n".join(lines + upload_status())
@@ -1003,8 +1184,12 @@ def catch_up_uploads() -> None:
 # ----------------------------------------------------------------------------
 # 开播检测
 # ----------------------------------------------------------------------------
-async def check(mon: Monitor):
+SPREAD = 0.7                       # 每个主播错开这么多秒再查, 一起查 TikTok 会拒绝
+
+
+async def check(mon: Monitor, delay: float = 0):
     try:
+        await asyncio.sleep(delay)
         return mon, await mon.client.is_live(), None
     except Exception as e:
         return mon, None, e
@@ -1052,7 +1237,7 @@ async def handle_result(mon: Monitor, is_live, err) -> None:
 
 async def poll_loop() -> None:
     while True:
-        results = await asyncio.gather(*(check(m) for m in list(monitors.values())))
+        results = await asyncio.gather(*(check(m, i * SPREAD) for i, m in enumerate(list(monitors.values()))))
         for mon, is_live, err in results:
             if monitors.get(mon.username) is mon:      # 期间被删除的跳过
                 await handle_result(mon, is_live, err)
@@ -1114,6 +1299,8 @@ async def handle_command(text: str) -> str:
     action, rest = parse_command(text)
     if action == "help":
         return HELP
+    if action == "night":
+        return set_night(rest)
     if action == "list":
         if not monitors:
             return "名单是空的. 发 /add 用户名 来添加."
@@ -1314,6 +1501,7 @@ async def main() -> None:
         monitors[n] = Monitor(n)
     record_set.update(u for u in _read_list(RECORD_FILE) if u in monitors)
     global sub_queue
+    load_night()
     nosub_set.update(_read_list(NOSUB_FILE))
     sub_queue = asyncio.Queue()
     for v in _read_list(SUB_QUEUE_FILE):              # 上次没做完的字幕任务
@@ -1346,6 +1534,7 @@ async def main() -> None:
                   "发 /list 看名单, /add 用户名 添加, /del 用户名 删除, /rec 用户名 开启录制."
                   + ("\n做好的视频会自动传到 Telegram, 传完删除电脑上的视频." if upload_ready() else ""))
     asyncio.create_task(recover_leftovers())
+    asyncio.create_task(night_watch())
     if SUB_RUN:
         asyncio.create_task(subtitle_worker())
     asyncio.create_task(upload_worker())        # 随时可能用 /uploadhere 开启上传

@@ -125,8 +125,8 @@ one() {
   python3 "$HERE/make_ass.py" "$v" "$ar" "${sub}_zh.srt" "$tmp/sub.ass" "$(dirname "$FF")/ffprobe" "${sub}_注音.srt" \
     || { echo "字幕排版失败"; return 1; }
   cp -R "$HERE/fonts" "$tmp/fonts"
-  # 画质优先，不省文件大小: crf 14，按画面内容分配码率，肉眼看不出损失
-  enc="-c:v libx264 -preset medium -crf 14 -maxrate 20M -bufsize 40M"
+  # 画质优先，不省文件大小: crf 16，按画面内容分配码率，肉眼看不出损失
+  enc="-c:v libx264 -preset medium -crf 16 -maxrate 20M -bufsize 40M"
   "$FF" -hide_banner -encoders 2>/dev/null | grep libx264 >/dev/null || enc="-c:v h264_videotoolbox -b:v 10M"
   # 帧率跟原片一样 (25 帧硬变成 30 帧会一顿一顿的)；读不出来或高于 30 就用 30
   fps="$("$(dirname "$FF")/ffprobe" -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$v" 2>/dev/null | head -1 \

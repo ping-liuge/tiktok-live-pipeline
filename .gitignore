@@ -35,3 +35,4 @@ notifier.log*
 *.原始录像.*
 *.stitch/
 *.merging/
+night.json
