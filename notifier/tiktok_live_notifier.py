@@ -548,10 +548,20 @@ async def probe(path: Path) -> dict:
     return info
 
 
-def frame_size(parts: list[tuple[int, int, int]]) -> tuple[int, int]:
-    """成品画面的宽高: 跟着主播的原画面走, 这样不用补黑边. parts 是 (宽, 高, 文件大小), 取录得最多的那段;
-    长边小于 1280 的放大到 1280."""
-    w, h, _ = max((p for p in parts if p[0] and p[1]), key=lambda p: p[2], default=(720, 1280, 0))
+async def main_size(parts: list[Path]) -> tuple[int, int]:
+    """整场里出现时间最长的画面宽高. 主播和别人连线时画面形状会变, 所以不能只看开头; 只解码关键帧, 很快."""
+    seen: collections.Counter = collections.Counter()
+    for p in parts:
+        _, err = await run_ffmpeg(["-skip_frame", "nokey", "-i", str(p), "-map", "0:v:0",
+                                   "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"])
+        seen.update((int(w), int(h)) for w, h in re.findall(r"Parsed_showinfo.*? s:(\d+)x(\d+) ", err))
+    return max(seen, key=lambda s: (seen[s], s[0] * s[1])) if seen else (0, 0)
+
+
+def frame_size(w: int, h: int) -> tuple[int, int]:
+    """成品画面的宽高: 跟着主播的原画面走, 这样不用补黑边. 长边小于 1280 的放大到 1280."""
+    if not w or not h:
+        return 720, 1280
     k = min(2560, max(1280, max(w, h))) / max(w, h)
     return max(2, round(w * k / 2) * 2), max(2, round(h * k / 2) * 2)
 
@@ -565,7 +575,8 @@ async def merge_parts(parts: list[Path], final: Path) -> float:
     if not pairs:
         return 0.0
     first = next((i for _, i in pairs if i["w"] and i["h"]), {"w": 720, "h": 1280})
-    W, H = frame_size([(i["w"], i["h"], p.stat().st_size) for p, i in pairs])
+    w, h = await main_size([p for p, _ in pairs])
+    W, H = frame_size(w or first["w"], h or first["h"])
     fps = round(first.get("fps") or 30)
     fps = min(30, max(10, fps))
     vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"

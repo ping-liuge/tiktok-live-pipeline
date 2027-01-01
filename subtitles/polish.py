@@ -85,13 +85,15 @@ def clean(ar, zh):
 
 def wrap(t, width=WIDTH):
     rows = []
+    t = t.replace("（听不清）", "\ue000\ue001\ue001\ue001\ue001")   # never break the row inside this mark
     while len(t) > width:
         goal = -(-len(t) // -(-len(t) // width))
         spots = [j for j in range(4, width + 1) if t[j] not in "，。！？、）”…" and t[j - 1] not in "（“"
                  and not (t[j - 1].isascii() and t[j].isascii() and t[j - 1] != " " != t[j])]
+        spots = [j for j in spots if t[j] != "\ue001"]
         cut = min(spots or [width], key=lambda j: abs(j - goal) - (5 if t[j - 1] in "，。？！ " else 0))
         rows.append(t[:cut].strip()); t = t[cut:].strip()
-    return rows + [t] if t else rows
+    return [r.replace("\ue000\ue001\ue001\ue001\ue001", "（听不清）") for r in (rows + [t] if t else rows)]
 
 def flat(t):
     """Undo old row breaks: no space between Chinese characters, keep it between Latin words."""
