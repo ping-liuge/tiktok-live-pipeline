@@ -41,7 +41,7 @@ fi
 up || { echo "Ollama 没有启动，请手动打开后再试"; exit 1; }
 
 one() {
-  local v="$1" dir base out sub x tmp enc data ar new fit from t psrc
+  local v="$1" dir base out sub x tmp enc fps data ar new fit from t psrc
   [ -f "$v" ] || { echo "找不到文件: $v"; return 1; }
   dir="$(cd "$(dirname "$v")" && pwd)"; base="$(basename "$v")"; v="$dir/$base"; base="${base%.*}"
   out="$dir/$base"; sub="$dir/字幕文件/$base"
@@ -125,11 +125,15 @@ one() {
   python3 "$HERE/make_ass.py" "$v" "$ar" "${sub}_zh.srt" "$tmp/sub.ass" "$(dirname "$FF")/ffprobe" "${sub}_注音.srt" \
     || { echo "字幕排版失败"; return 1; }
   cp -R "$HERE/fonts" "$tmp/fonts"
-  enc="-c:v h264_videotoolbox -b:v 4M"
-  "$FF" -hide_banner -encoders 2>/dev/null | grep h264_videotoolbox >/dev/null || enc="-c:v libx264 -preset veryfast -crf 23"
+  # 画质优先: 按画面内容分配码率 (crf 17, 肉眼基本看不出损失)，文件大小跟着原片走
+  enc="-c:v libx264 -preset medium -crf 17 -maxrate 8M -bufsize 16M"
+  "$FF" -hide_banner -encoders 2>/dev/null | grep libx264 >/dev/null || enc="-c:v h264_videotoolbox -b:v 6000k"
+  # 帧率跟原片一样 (25 帧硬变成 30 帧会一顿一顿的)；读不出来或高于 30 就用 30
+  fps="$("$(dirname "$FF")/ffprobe" -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$v" 2>/dev/null | head -1 \
+    | awk -F/ '{ r = ($2 > 0) ? $1 / $2 : 0; if (r >= 10 && r <= 30.01) print $1 "/" $2; else print 30 }')"
   ( cd "$tmp" && "$FF" -nostdin -hide_banner -loglevel error -stats -y -i "$v" \
       -vf "ass=sub.ass:fontsdir=fonts" \
-      -r 30 $enc -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart out.mp4 ) \
+      -r "${fps:-30}" $enc -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart out.mp4 ) \
     && mv "$tmp/out.mp4" "${out}_注音.mp4" || { echo "压制失败"; return 1; }
   rm -rf "$tmp"
   echo "成品: ${out}_注音.mp4"

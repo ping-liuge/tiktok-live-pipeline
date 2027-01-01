@@ -13,7 +13,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BATCH, BEFORE, AFTER, SCENE = 10, 6, 3, 90
 RULES = """你是专业字幕翻译，把沙特、阿联酋年轻人的直播口语翻成中文。
 1. 先看懂整段在说什么，再翻。译文要像中国人平时聊天，单独看一句也能懂，不要逐词硬译。
-2. 原文是机器听写的，有错字。可以按读音和上下文推测；有点把握但不确定，就在句尾加（？）；完全不通，只写（听不清）。不要编造。
+2. 原文是机器听写的，有错字，有些行根本不成句。只有读音或前后文能支持时才推测，并在句尾加（？）；读不通就只写（听不清）。
+   观众拿这个学阿语，翻错比空着更糟。不要编造，也不要拿前文或场景里的话来填。
    除了（？）和（听不清），不许写任何括号、注释、解释或备选译法。
 3. 严格一行对一行，不合并、不挪到别的行。短句就短译。
 4. 注意谁对谁做，不要把肯定和否定翻反。人名不要当成普通词或国名；给了固定写法就照写，没给就音译。
@@ -23,11 +24,13 @@ RULES = """你是专业字幕翻译，把沙特、阿联酋年轻人的直播口
 6. 不要用“搞”“弄”“整”这类意思含糊的动词，中文里容易被读成性暗示。原文是什么具体动作就写什么（做、学、找、拿、买、要、讨钱）。
    原文没有性的意思，译文就不能有性暗示；只有原文真有 نيك、زب 这类词，才按第5条翻。
    原文没提到的地点、人物、动作一律不加，比如原文没说“在家里”，就不能写“在家里”。
-每行输出三项: 编号|这一行原文的第一个词|中文
-例: 7|باتشر|明天我去找你"""
+每行输出四项: 编号|这一行原文的第一个词|把握|中文
+把握只写一个字: 高=原文通顺，意思清楚；中=有错字，但意思大致能定；低=原文不成句，中文是猜的。
+例: 7|باتشر|高|明天我去找你
+例: 8|تنرى|低|（听不清）"""
 
-# 译文用了含糊的“搞”、原文却没有性的意思 -> 再单独翻一次
-VAGUE = re.compile(r"搞(?!笑|定|错|清|懂|不懂|不清|明白|不明白|砸|乱|坏|鬼|什么|啥|得|不好|半天)")
+# 译文用了含糊的“搞 / 弄 / 整他”、原文却没有性的意思 -> 再单独翻一次，还是这样就写（听不清）
+VAGUE = re.compile(r"搞|(?<![捉嘲玩愚戏])弄(?!堂)|(?<![完调平工修规齐端严])整(?=[你我他她它死活]|一下|点儿|出来)")
 SEX_EXACT = {"كس", "كسم", "كسمك", "زب", "زبي", "زبك", "زبه", "عير", "عيري", "عيرك"}   # short words: whole word only (باكستان has كس inside)
 SEX_START = ("نيك", "انيك", "ينيك", "بنيك", "تنيك", "ناكك", "ناكه", "منيوك", "منايك", "منيك", "طيز", "مكوت", "مكوه",
              "قحب", "شرموط", "خنيث", "مخنث", "لوطي", "ديوث")
@@ -60,7 +63,7 @@ def scene(part):
 def ask(ids, about, strict=False):
     lo, hi = ids[0], ids[-1]
     lines = [cues[i][2] for i in ids]
-    system = RULES + (f"\n整个视频: {HINT}" if HINT else "") + f"\n这一段大概在聊: {about}（仅供参考，以原文为准）" + (("\n这句里有脏话，必须原样翻出来: " + "; ".join(f"{w[0][0]}={w[1]}" for w in polish.swearing(cues[lo][2]))) if strict and polish.swearing(cues[lo][2]) else "") + ("\n这句不要用“搞”字，原文是什么动作就写什么，不要有性暗示。" if strict and not sexual(cues[lo][2]) else "") + polish.names_hint("\n".join(lines)) + glossary("\n".join(lines))
+    system = RULES + (f"\n整个视频: {HINT}" if HINT else "") + f"\n这一段大概在聊: {about}（仅供参考，以原文为准）" + (("\n这句里有脏话，必须原样翻出来: " + "; ".join(f"{w[0][0]}={w[1]}" for w in polish.swearing(cues[lo][2]))) if strict and polish.swearing(cues[lo][2]) else "") + ("\n这句不要用“搞”“弄”“整”，原文是什么动作就写什么（办好、说清楚、干什么），不要有性暗示；看不出是什么动作就写（听不清）。" if strict and not sexual(cues[lo][2]) else "") + polish.names_hint("\n".join(lines)) + glossary("\n".join(lines))
     user = ""
     prev = [i for i in range(max(0, lo - BEFORE), lo) if i in done]
     if prev: user += "【前文，不要输出】\n" + "\n".join(f"{cues[i][2]} => {done[i]}" for i in prev) + "\n"
@@ -71,13 +74,14 @@ def ask(ids, about, strict=False):
     for l in llm.chat(MODEL, system, user, 0.2).splitlines():
         p = [x.strip() for x in re.split(r"[|｜]", l)]
         if len(p) < 2 or not p[0].isdigit() or int(p[0]) - 1 not in ids: continue
-        i, zh = int(p[0]) - 1, p[-1]
+        i, zh = int(p[0]) - 1, p[-1].replace("搞笑", "好笑")
+        if len(p) >= 4 and p[2][:1] == "低": zh = "（听不清）"       # 模型自己说是猜的，就不给观众看
         if not zh or re.search(r"[\u0600-\u06ff]", zh): continue
         if len(p) >= 3:                                  # 抄回来的第一个词对不上 = 串行了
             a, b = norm(p[1]).split()[:1], norm(cues[i][2]).split()[:1]
             if a and b and difflib.SequenceMatcher(None, a[0], b[0]).ratio() < .5: continue
         if not strict and polish.softened(cues[i][2], zh): continue      # swearing was toned down: ask again, firmly
-        if not strict and vague(cues[i][2], zh): continue                  # vague 搞: ask again, plainly
+        if vague(cues[i][2], zh): continue                                 # vague 搞: ask again, plainly; twice = unclear
         good[i] = polish.clean(cues[i][2], zh)
     return good
 
@@ -101,4 +105,4 @@ for s in range(0, len(cues), SCENE):
                 redo += 1; done.update(ask([i], about, True))
         print(f"{ids[-1] + 1}/{len(cues)}", flush=True)
 write_srt(DST, [(a, e, "\n".join(polish.wrap(done.get(i, "（听不清）")))) for i, (a, e, _) in enumerate(cues)])
-print(f"完成: {len(cues)} 句，单独重翻 {redo} 句，没翻出来 {sum(i not in done for i in range(len(cues)))} 句")
+print(f"完成: {len(cues)} 句，单独重翻 {redo} 句，听不清 {sum('听不清' in done.get(i, '听不清') for i in range(len(cues)))} 句")
