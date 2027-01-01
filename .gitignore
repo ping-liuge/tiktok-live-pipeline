@@ -28,6 +28,7 @@ subtitles/fonts/*.otf
 *.session
 *.session-journal
 upload_target.json
+upload_tags.json
 upload_queue.json
 upload_since.txt
 notifier.log*

@@ -133,6 +133,7 @@ Put a CJK font in `subtitles/fonts/` (see the README there). Recordings are subt
 | `/sub` | show subtitle queue progress |
 | `/nosub user` · `/sub user` | skip subtitles for a creator / turn them back on |
 | `/uploadhere@<botname>` (in a group topic) · `/noupload` | upload finished videos to that topic / stop uploading |
+| `/tag <user> <tag>` · `/tag` · `/tag <user> -` | hashtag used in upload captions for that streamer (default: the username) / list / remove |
 
 ## Configuration
 

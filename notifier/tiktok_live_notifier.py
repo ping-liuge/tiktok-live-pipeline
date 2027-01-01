@@ -62,6 +62,21 @@ UPLOADER = HERE / "tg_upload.py"
 UP_QUEUE_FILE = HERE / "upload_queue.json"
 UP_SINCE_FILE = HERE / "upload_since.txt"     # 这个时间之后做好的字幕版视频, 启动时补传
 UP_TARGET_FILE = HERE / "upload_target.json"  # 传到哪个群的哪个话题: 在那里发 /uploadhere@bot名 设置
+TAG_FILE = HERE / "upload_tags.json"          # 上传时给某个主播打的标签, 用 /tag 用户名 标签 设置
+
+
+def load_tags() -> dict[str, str]:
+    try:
+        d = json.loads(TAG_FILE.read_text("utf-8"))
+        return {str(k).lower(): str(v) for k, v in d.items()} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_tags(tags: dict[str, str]) -> None:
+    tmp = TAG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(tags, ensure_ascii=False, indent=2), "utf-8")
+    os.replace(tmp, TAG_FILE)
 
 
 def upload_ready() -> bool:
@@ -91,12 +106,14 @@ HELP = ("管理主播的指令:\n"
         "字幕进度:  /sub\n"
         "某人录完不加字幕:  /nosub 用户名  (恢复: /sub 用户名)\n"
         "自动上传到群里的话题: 在那个话题里发 /uploadhere@bot用户名  (关闭: /noupload)\n"
+        "上传时打的标签:  /tag 用户名 标签  (例如 /tag tom 汤姆; 只发 /tag 看全部)\n"
         "也可以直接发 +用户名 或 -用户名; 一次可写多个, 用空格隔开; "
         "发 tiktok.com/@用户名 的主页链接也行.")
 
 CMDS = [
     ("noupload", ["/noupload", "关闭上传", "不上传"]),
     ("uploadhere", ["/uploadhere"]),
+    ("tag", ["/tag", "标签"]),
     ("nosub", ["/nosub", "nosub", "不加字幕", "关闭字幕"]),
     ("sub", ["/sub", "sub", "字幕"]),
     ("norec", ["/norec", "/unrec", "norec", "停止录制", "取消录制", "关闭录制", "不录"]),
@@ -852,7 +869,7 @@ def up_caption(video: Path, subbed: bool, note: str = "") -> str:
         when = f"{d[:4]}-{d[4:6]}-{d[6:]} {t[:2]}:{t[2:4]}"
     else:
         u, when = video.stem, ""
-    tag = "#" + re.sub(r"\W", "_", u)
+    tag = "#" + re.sub(r"\W", "_", load_tags().get(u.lower()) or u)
     return f"[自动上传] @{u} 直播录像 {when}\n{'中文字幕版' if subbed else '原版'}{note}\n{tag}"
 
 
@@ -1088,6 +1105,29 @@ async def handle_command(text: str) -> str:
             tag = "  [录制中]" if u in recorders else (f"  [自动录制{plus}]" if u in record_set else "")
             lines.append(f"@{u}  {m.status}{tag}")
         return "\n".join(lines)
+    if action == "tag":
+        tags = load_tags()
+        parts = rest.split()
+        if not parts:
+            if not tags:
+                return "还没设置标签. 上传时默认用主播用户名当标签. 设置: /tag 用户名 标签  (例如 /tag tom 汤姆)"
+            return "上传时打的标签:\n" + "\n".join(f"@{u} -> #{t}" for u, t in sorted(tags.items())) + \
+                "\n改: /tag 用户名 标签   删: /tag 用户名 -"
+        names = extract_names(parts[0])
+        if not names or VALID_NAME.fullmatch(names[0]) is None:
+            return "格式: /tag 用户名 标签  (例如 /tag tom 汤姆)"
+        u = names[0]
+        if len(parts) < 2 or parts[1] in ("-", "删除"):
+            if tags.pop(u, None) is None:
+                return f"@{u} 本来就没设置标签"
+            save_tags(tags)
+            return f"已删除 @{u} 的标签, 以后上传用 #{re.sub(chr(92) + 'W', '_', u)}"
+        t = parts[1].lstrip("#＃")
+        if not t:
+            return "标签不能是空的"
+        tags[u] = t
+        save_tags(tags)
+        return f"好的: 以后自动上传的 @{u} 视频会打上 #{re.sub(chr(92) + 'W', '_', t)}"
     if action == "uploadhere":
         return (f"这条指令要发在群里: 先把我 (@{BOT_NAME or 'bot'}) 拉进你的群, 再到要放视频的那个话题里发\n"
                 f"/uploadhere@{BOT_NAME or 'bot用户名'}")
