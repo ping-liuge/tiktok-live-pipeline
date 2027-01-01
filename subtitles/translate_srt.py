@@ -30,7 +30,7 @@ RULES = """你是专业字幕翻译，把沙特、阿联酋年轻人的直播口
 例: 7|باتشر|高|明天我去找你
 例: 8|تنرى|低|（听不清）"""
 
-# 译文用了含糊的“搞 / 弄 / 整他”、原文却没有性的意思 -> 再单独翻一次，还是这样就写（听不清）
+# 译文用了含糊的“搞 / 弄 / 整他”、原文却没有性的意思 -> 再单独翻一次
 VAGUE = re.compile(r"搞|(?<![捉嘲玩愚戏])弄(?!堂)|(?<![完调平工修规齐端严])整(?=[你我他她它死活]|一下|点儿|出来)")
 SEX_EXACT = {"كس", "كسم", "كسمك", "زب", "زبي", "زبك", "زبه", "عير", "عيري", "عيرك"}   # short words: whole word only (باكستان has كس inside)
 SEX_START = ("نيك", "انيك", "ينيك", "بنيك", "تنيك", "ناكك", "ناكه", "منيوك", "منايك", "منيك", "طيز", "مكوت", "مكوه",
@@ -41,6 +41,13 @@ def sexual(ar):
             if w.startswith(p) and (w[len(p):] in SEX_EXACT or w[len(p):].startswith(SEX_START)): return True
     return False
 def vague(ar, zh): return bool(VAGUE.search(zh)) and not sexual(ar)
+# 重翻后还是用了这些字: 换成具体的说法，标（？），不把整句丢掉
+PLAIN = [(r"[搞弄]定", "办好"), (r"[搞弄](?=清楚|明白)", "说"), (r"[搞弄](?=不?[清懂明])", "看"), (r"[搞弄]错", "错"), (r"[搞弄]坏", "损坏"), (r"[搞弄]乱", "打乱"),
+         (r"[搞弄]断", "折断"), (r"[搞弄]脏", "变脏"), (r"[搞弄](?=砸|丢)", ""),
+         (r"(?<![捉嘲玩愚戏])[搞弄](?!堂)", "做")]
+def plain(zh):
+    for a, b in PLAIN: zh = re.sub(a, b, zh)
+    return zh if zh.endswith("（？）") or "听不清" in zh else zh + "（？）"
 
 table = []
 with open(os.path.join(HERE, "dialect.txt"), encoding="utf-8-sig") as f:
@@ -85,7 +92,10 @@ def ask(ids, about, strict=False):
             a, b = norm(p[1]).split()[:1], norm(cues[i][2]).split()[:1]
             if a and b and difflib.SequenceMatcher(None, a[0], b[0]).ratio() < .5: continue
         if not strict and polish.softened(cues[i][2], zh): continue      # swearing was toned down: ask again, firmly
-        if vague(cues[i][2], zh): continue                                 # vague 搞: ask again, plainly; twice = unclear
+        if vague(cues[i][2], zh):                                          # vague 搞: ask again, plainly
+            if not strict: continue
+            zh = plain(zh)
+            if vague(cues[i][2], zh): continue
         good[i] = polish.clean(cues[i][2], zh)
     return good
 
