@@ -480,10 +480,8 @@ async def end_recording(u: str) -> bool:
 async def watch_recording(rec: Recording, sess: Session) -> None:
     u = rec.username
     assert rec.proc.stdout is not None
-    async for raw in rec.proc.stdout:
-        line = raw.decode("utf-8", "replace").strip()
-        if line:
-            rec.tail.append(line)
+    async for line in read_lines(rec.proc.stdout):
+        rec.tail.append(line)
     code = await rec.proc.wait()
     if recorders.get(u) is rec:
         del recorders[u]
@@ -654,6 +652,21 @@ async def night_watch() -> None:
             heavy_now = False
             if night["on"]:
                 await send_tg("排队的都做完了, 恢复成夜里再做.")
+
+
+async def read_lines(stream: asyncio.StreamReader):
+    """一行一行读程序的输出. ffmpeg 的进度只用 \\r 刷新、从不换行, 用 StreamReader 自带的按行读取,
+    一「行」超过 64 KB 就会报错, 没人接着读, 程序也就卡死了. 所以这里 \\r 和 \\n 都算换行."""
+    buf = b""
+    while chunk := await stream.read(8192):
+        *lines, buf = re.split(rb"[\r\n]+", buf + chunk)
+        if len(buf) > 65536:
+            lines, buf = [*lines, buf], b""
+        for x in lines:
+            if x.strip():
+                yield x.decode("utf-8", "replace").strip()
+    if buf.strip():
+        yield buf.decode("utf-8", "replace").strip()
 
 
 async def run_ffmpeg(args: list[str]) -> tuple[int, str]:
@@ -948,6 +961,16 @@ def sub_output(video: Path) -> Path:
     return video.with_name(video.stem + "_注音.mp4")
 
 
+def load_sub_pending() -> list[str]:
+    """队列里是文件路径, 不能像用户名那样转成小写 (转了以后, 传完就认不出是 recordings 里的文件, 不会删)."""
+    try:
+        data = json.loads(SUB_QUEUE_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    here = {str(p).lower(): str(p) for p in REC_DIR.glob("*.mp4")}      # 旧版存的小写路径, 换回真正的
+    return list(dict.fromkeys(here.get(str(v).lower(), str(v)) for v in data if v))
+
+
 def save_sub_pending() -> None:
     _write_list(SUB_QUEUE_FILE, sub_pending)
 
@@ -967,7 +990,11 @@ def enqueue_subtitle(video: Path) -> None:
 
 async def process_subtitle(v: str) -> None:
     video = Path(v)
-    if not video.exists() or sub_output(video).exists():
+    if not video.exists():
+        return
+    if sub_output(video).exists():           # 字幕版早就做好了 (例如上次中途出错), 只差上传
+        if upload_ready():
+            enqueue_upload(sub_output(video), [sub_output(video), video], up_caption(video, True))
         return
     name = video.name
     start = time.time()
@@ -981,13 +1008,16 @@ async def process_subtitle(v: str) -> None:
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         sub_current.update(name=name, start=start, proc=proc)
-        async for raw in proc.stdout:
-            line = raw.decode("utf-8", "replace").rstrip()
-            logf.write(line + "\n")
-            for part in line.split("\r"):
-                if part.strip():
-                    tail.append(part.strip()[:200])
-        code = await proc.wait()
+        try:
+            async for line in read_lines(proc.stdout):
+                tail.append(line[:200])
+                if not line.startswith("frame="):        # 压制进度每秒好几条, 不用都记下来
+                    logf.write(line + "\n")
+            code = await proc.wait()
+        finally:
+            if proc.returncode is None:      # 我们这边出错了: 别留下没人管的程序
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGTERM)
     minutes = (time.time() - start) / 60
     out = sub_output(video)
     if code == 0 and out.exists():
@@ -1006,17 +1036,29 @@ async def process_subtitle(v: str) -> None:
 
 
 async def subtitle_worker() -> None:
+    tries: collections.Counter = collections.Counter()
     while True:
         v = await sub_queue.get()
         try:
-            need = (await probe(Path(v)))["dur"] / 60 if Path(v).exists() and FFMPEG else 0
-            async with heavy(Path(v).name, "加字幕", need):          # 一分钟视频大约要一分钟
-                await process_subtitle(v)
+            if sub_output(Path(v)).exists() or not Path(v).exists():
+                await process_subtitle(v)                            # 只差上传, 不用等到夜里
+            else:
+                need = (await probe(Path(v)))["dur"] / 60 if FFMPEG else 0
+                async with heavy(Path(v).name, "加字幕", need):      # 一分钟视频大约要一分钟
+                    await process_subtitle(v)
         except asyncio.CancelledError:
             raise                      # 程序退出: 留在队列文件里, 下次启动接着做
         except Exception as e:
-            log.warning("自动字幕出错: %r", e)
+            log.warning("自动字幕出错 (%s): %r", Path(v).name, e)
+            sub_current.clear()
+            tries[v] += 1
+            if tries[v] < 3:                 # 程序自己出错: 留在队列里再做, 已经听写、翻译好的会直接用
+                sub_queue.put_nowait(v)
+                await asyncio.sleep(5)
+                continue
+            await send_tg(f"{Path(v).name} 加字幕时程序连续出错 3 次, 先不做了, 视频留在电脑上.\n{e!r}"[:500])
         sub_current.clear()
+        tries.pop(v, None)
         if v in sub_pending:
             sub_pending.remove(v)
             save_sub_pending()
@@ -1116,12 +1158,10 @@ async def process_upload(item: dict) -> str:
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, start_new_session=True)
     up_current.update(name=f.name, start=start, proc=proc, pct="")
-    async for raw in proc.stdout:
-        line = raw.decode("utf-8", "replace").strip()
-        if line:
-            tail.append(line[:200])
-            if line.startswith("上传 "):
-                up_current["pct"] = line.rsplit(" ", 1)[-1]
+    async for line in read_lines(proc.stdout):
+        tail.append(line[:200])
+        if line.startswith("上传 "):
+            up_current["pct"] = line.rsplit(" ", 1)[-1]
     code = await proc.wait()
     mins = max(1, round((time.time() - start) / 60))
     if code == 0:
@@ -1513,8 +1553,10 @@ async def main() -> None:
     load_night()
     nosub_set.update(_read_list(NOSUB_FILE))
     sub_queue = asyncio.Queue()
-    for v in _read_list(SUB_QUEUE_FILE):              # 上次没做完的字幕任务
-        if Path(v).exists() and not sub_output(Path(v)).exists():
+    left = [v for v in load_sub_pending() if Path(v).exists()]      # 上次没做完的字幕任务
+    made = [Path(v) for v in left if sub_output(Path(v)).exists()]          # 其中字幕版已经做好, 只差上传的
+    for v in left:
+        if Path(v) not in made:
             sub_pending.append(v)
             sub_queue.put_nowait(v)
     save_sub_pending()
@@ -1526,6 +1568,8 @@ async def main() -> None:
                 up_pending.append(x)
                 up_queue.put_nowait(x)
         save_up_pending()
+        for v in made:
+            enqueue_upload(sub_output(v), [sub_output(v), v], up_caption(v, True))
         catch_up_uploads()
     loop = asyncio.get_running_loop()
     me = asyncio.current_task()
