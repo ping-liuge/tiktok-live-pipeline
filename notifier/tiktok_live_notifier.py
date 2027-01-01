@@ -582,9 +582,9 @@ async def merge_parts(parts: list[Path], final: Path) -> float:
                              "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                              "-movflags", "+faststart"]
             ok = False
-            # crf 16: 几乎无损. 后面压字幕还要再编码一次, 这一步先丢细节, 后面就补不回来了
-            for enc in (["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p"],
-                        ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p"]):
+            # crf 12: 几乎无损. 后面压字幕还要再编码一次, 这一步先丢细节, 后面就补不回来了
+            for enc in (["-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-pix_fmt", "yuv420p"],
+                        ["-c:v", "h264_videotoolbox", "-b:v", "12M", "-pix_fmt", "yuv420p"]):
                 rc, err = await run_ffmpeg(src + common + enc + [str(out)])
                 if rc == 0 and out.exists() and out.stat().st_size > 0:
                     ok = True
