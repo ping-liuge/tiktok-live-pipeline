@@ -548,6 +548,14 @@ async def probe(path: Path) -> dict:
     return info
 
 
+def frame_size(parts: list[tuple[int, int, int]]) -> tuple[int, int]:
+    """成品画面的宽高: 跟着主播的原画面走, 这样不用补黑边. parts 是 (宽, 高, 文件大小), 取录得最多的那段;
+    长边小于 1280 的放大到 1280."""
+    w, h, _ = max((p for p in parts if p[0] and p[1]), key=lambda p: p[2], default=(720, 1280, 0))
+    k = min(2560, max(1280, max(w, h))) / max(w, h)
+    return max(2, round(w * k / 2) * 2), max(2, round(h * k / 2) * 2)
+
+
 async def merge_parts(parts: list[Path], final: Path) -> float:
     """把片段转成统一分辨率的 H.264/AAC 并合并. 成功返回时长(秒), 失败返回 0."""
     if not FFMPEG:
@@ -557,9 +565,7 @@ async def merge_parts(parts: list[Path], final: Path) -> float:
     if not pairs:
         return 0.0
     first = next((i for _, i in pairs if i["w"] and i["h"]), {"w": 720, "h": 1280})
-    portrait = first["w"] <= first["h"]
-    big = max(first["w"], first["h"]) > 1280
-    W, H = ((1080, 1920) if big else (720, 1280)) if portrait else ((1920, 1080) if big else (1280, 720))
+    W, H = frame_size([(i["w"], i["h"], p.stat().st_size) for p, i in pairs])
     fps = round(first.get("fps") or 30)
     fps = min(30, max(10, fps))
     vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
