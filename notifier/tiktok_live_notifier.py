@@ -181,6 +181,7 @@ class Recording:
         self.tail: collections.deque[str] = collections.deque(maxlen=8)
         self.stopped_by_user = False
         self.stalled = False
+        self.upgrade = False                    # 为了换回直连的高画质而断开
 
 
 monitors: dict[str, Monitor] = {}
@@ -264,6 +265,8 @@ class Session:
         self.fmt = 0                        # 下一段用 FORMATS 里的第几种线路
         self.fails = 0                      # 连续几段没录到内容
         self.switches = 0                   # 因为没画面换了几次线路
+        self.upgrades = 0                   # 从备用线路换回直连几次
+        self.direct_bad = False             # 直连在这场里没画面过: 不再自动换回去
         self.api_status: int | None = None  # 直连时 TikTok 接口说的状态: 2 在直播, 4 没直播
 
 
@@ -292,8 +295,10 @@ async def stream_urls(u: str) -> tuple[int | None, list[tuple[str, str]]]:
     mon = monitors.get(u) or Monitor(u)
     asked, d = mon.room
     mon.room = (0.0, {})                     # 一个回答只用一次; 断流后再来, 要问新的
-    if time.time() - asked < ROOM_FRESH and parse_room(d)[1]:
-        return parse_room(d)                 # 刚查过开播, 直接用那次的地址, 不再多问
+    if time.time() - asked < ROOM_FRESH:
+        if parse_room(d)[1]:
+            return parse_room(d)             # 刚查过开播, 直接用那次的地址, 不再多问
+        log.info("[@%s] 查开播的回答里还没有直播流地址 (状态 %s)", u, parse_room(d)[0])
     for wait in (2, 4, 6, None):             # TikTok 有时临时拒绝 (HTTP 403, 空内容), 隔几秒再问
         try:
             d = await mon.ask()
@@ -461,6 +466,20 @@ async def watchdog(rec: Recording) -> None:
             return
 
 
+def back_to_direct(u: str) -> bool:
+    """正用备用线路 (yt-dlp) 录, 画质往往低一截. 每分钟查开播时, 回答里本来就带直连地址: 有了就换回去接着录."""
+    rec, sess, mon = recorders.get(u), sessions.get(u), monitors.get(u)
+    if (rec is None or sess is None or mon is None or FORMATS[rec.fmt][1] == "direct" or sess.direct_bad
+            or sess.upgrades >= 3 or rec.stopped_by_user or rec.stalled or rec.upgrade or rec.proc.returncode is not None
+            or time.time() - rec.started < 20 or not parse_room(mon.room[1])[1]):
+        return False
+    sess.upgrades += 1
+    rec.upgrade = True
+    log.info("[@%s] 拿到直连地址了, 从 %s 换回直连 (高画质)", u, FORMATS[rec.fmt][0])
+    asyncio.create_task(terminate(rec.proc))         # watch_recording 会马上接着录下一段
+    return True
+
+
 async def end_recording(u: str) -> bool:
     """用户关闭录制或删除主播: 停掉当前片段, 整理已录内容."""
     sess = sessions.get(u)
@@ -502,16 +521,19 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
     mon = monitors.get(u)
     want_more = (u in record_set and not stopped and mon is not None and mon.status in ("直播中", "查询失败"))
 
+    if rec.upgrade:                          # 换回直连
+        sess.fmt = 0
     if rec.stalled:                          # 没画面: 下一段换一条线路
+        sess.direct_bad = sess.direct_bad or FORMATS[rec.fmt][1] == "direct"
         sess.fmt = (rec.fmt + 1) % len(FORMATS)
         sess.switches += 1
         log.info("[@%s] 下一段改用 %s", u, FORMATS[sess.fmt][0])
 
     if files and want_more:                  # 断流或断线, 但直播还在: 马上接着录
         sess.fails = 0
-        log.info("[@%s] 录制片段结束 (%s), 3 秒后接着录", u,
-                 "没画面" if rec.stalled else f"exit {code}")
-        await asyncio.sleep(3)
+        log.info("[@%s] 录制片段结束 (%s), %s接着录", u,
+                 "换线路" if rec.upgrade else "没画面" if rec.stalled else f"exit {code}", "马上" if rec.upgrade else "3 秒后")
+        await asyncio.sleep(0 if rec.upgrade else 3)
         if sessions.get(u) is sess:
             await start_recording(u)
         return
@@ -1281,6 +1303,7 @@ async def handle_result(mon: Monitor, is_live, err) -> None:
                     log.warning("[@%s] alert NOT delivered - retry next cycle", u)
             if u in record_set:
                 await start_recording(u)
+                back_to_direct(u)
             return
         mon.status = "未开播"
         if mon.was_live:
