@@ -140,6 +140,7 @@ Put a CJK font in `subtitles/fonts/` (see the README there). Recordings are subt
 | `/nosub user` · `/sub user` | skip subtitles for a creator / turn them back on |
 | `/uploadhere@<botname>` (in a group topic) · `/noupload` | upload finished videos to that topic / stop uploading |
 | `/tag <user> <tag>` · `/tag` · `/tag <user> -` | hashtag used in upload captions for that streamer (default: the username) / list / remove |
+| `/keep user` · `/nokeep user` · `/keep` | keep a creator's videos on disk after the upload (default: deleted) / undo / list |
 
 ## Configuration
 

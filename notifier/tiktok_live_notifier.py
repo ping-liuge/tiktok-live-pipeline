@@ -8,7 +8,7 @@ TikTok Live Notifier + Telegram 名单管理 + 自动录制
 - 录完自动交给「阿语字幕」生成中文字幕版 (*_注音.mp4), 一次处理一个:
     /sub 查看字幕进度   /nosub 用户名 不加字幕   /sub 用户名 恢复
 - 做好的视频由 bot 自动传到你群里的某个话题 (把 bot 拉进群, 在那个话题里发 /uploadhere@bot名),
-  传完删除电脑上的视频
+  传完删除电脑上的视频 (想留着某个主播的: /keep 用户名)
 - 录制时盯着「有没有新画面」, 一分钟没有就重连并换一条线路 (原画 FLV / 其他画质 FLV / HLS)
 - 录好的原始文件先用 flv_stitcher (来自 Michele0303/tiktok-live-recorder, MIT) 理顺再转换;
   转出来比实际录到的画面短, 就保留原始文件并提醒你
@@ -72,6 +72,8 @@ UPLOADER = HERE / "tg_upload.py"
 UP_QUEUE_FILE = HERE / "upload_queue.json"
 UP_SINCE_FILE = HERE / "upload_since.txt"     # 这个时间之后做好的字幕版视频, 启动时补传
 UP_TARGET_FILE = HERE / "upload_target.json"  # 传到哪个群的哪个话题: 在那里发 /uploadhere@bot名 设置
+KEEP_FILE = HERE / "keep.json"                # 这些主播的视频传完不删, 用 /keep 用户名 设置
+KEEP_WARN_GB = 20                             # 留着视频时, 硬盘剩余少于这个数就提醒
 TAG_FILE = HERE / "upload_tags.json"          # 上传时给某个主播打的标签, 用 /tag 用户名 标签 设置
 
 
@@ -117,6 +119,7 @@ HELP = ("管理主播的指令:\n"
         "某人录完不加字幕:  /nosub 用户名  (恢复: /sub 用户名)\n"
         "自动上传到群里的话题: 在那个话题里发 /uploadhere@bot用户名  (关闭: /noupload)\n"
         "上传时打的标签:  /tag 用户名 标签  (例如 /tag tom 汤姆; 只发 /tag 看全部)\n"
+        "某人的视频传完不删, 留在电脑上:  /keep 用户名  (恢复删除: /nokeep 用户名)\n"
         "夜里再转换和加字幕:  /night 02:00 09:00  (马上做: /night now; 不分时间: /night off)\n"
         "也可以直接发 +用户名 或 -用户名; 一次可写多个, 用空格隔开; "
         "发 tiktok.com/@用户名 的主页链接也行.")
@@ -126,6 +129,8 @@ CMDS = [
     ("noupload", ["/noupload", "关闭上传", "不上传"]),
     ("uploadhere", ["/uploadhere"]),
     ("tag", ["/tag", "标签"]),
+    ("nokeep", ["/nokeep", "不保留"]),
+    ("keep", ["/keep", "保留"]),
     ("nosub", ["/nosub", "nosub", "不加字幕", "关闭字幕"]),
     ("sub", ["/sub", "sub", "字幕"]),
     ("norec", ["/norec", "/unrec", "norec", "停止录制", "取消录制", "关闭录制", "不录"]),
@@ -942,7 +947,7 @@ async def finalize_now(u: str, sess: Session, parts: list[Path], final: Path, re
         log.warning("[@%s] 结果太短, 原始录像已保留: %s", u, ", ".join(p.name for p in kept))
     log.info("[@%s] 录制完成 -> %s (%s)", u, final.name, fmt_size(size))
     nxt = ("\n接下来自动生成中文字幕, 完成后通知你" if subtitles_on(u)
-           else "\n接下来自动上传到 Telegram, 传完删除电脑上的视频" if upload_ready() else "")
+           else "\n接下来自动上传到 Telegram, " + after_upload(final) if upload_ready() else "")
     await send_tg(f"{head}@{u} {how}\n视频时长{dur}, 大小 {fmt_size(size)}{extra}\n"
                   f"文件: recordings/{final.name}{nxt}")
     if subtitles_on(u):
@@ -999,6 +1004,7 @@ async def _recover(files: list[Path]) -> None:
 # 自动字幕: 录完的视频交给「阿语字幕」的 run.sh, 跟手动拖进 App 效果一样
 # ----------------------------------------------------------------------------
 nosub_set: set[str] = set()
+keep_set: set[str] = set()                  # 视频传完也留在电脑上的主播
 sub_pending: list[str] = []                 # 等待/正在加字幕的视频 (存盘, 重启后接着做)
 sub_current: dict = {}                      # 正在处理的那一个
 sub_queue: asyncio.Queue | None = None
@@ -1072,7 +1078,7 @@ async def process_subtitle(v: str) -> None:
         up = upload_ready()
         await send_tg(f"中文字幕版已生成 (用时约 {max(1, round(minutes))} 分钟)\n"
                       f"文件: recordings/{out.name}"
-                      + ("\n接下来自动上传到 Telegram, 传完删除电脑上的视频" if up else ""))
+                      + ("\n接下来自动上传到 Telegram, " + after_upload(video) if up else ""))
         if up:
             enqueue_upload(out, [out, video], up_caption(video, True))
     else:
@@ -1130,6 +1136,8 @@ def subtitle_status() -> str:
         lines.append(night_text().splitlines()[0])
     if nosub_set:
         lines.append("录完不加字幕的主播: " + ", ".join("@" + u for u in sorted(nosub_set)))
+    if keep_set:
+        lines.append("传完留在电脑上的主播: " + ", ".join("@" + u for u in sorted(keep_set)))
     return "\n".join(lines + upload_status())
 
 
@@ -1158,8 +1166,28 @@ def load_up_pending() -> list[dict]:
     return [x for x in data if isinstance(x, dict) and x.get("file")]
 
 
+def name_parts(video: Path):
+    """文件名 -> 用户名, 日期, 时间"""
+    return re.match(r"(.+)_(\d{8})_(\d{6})$", video.stem.replace("_注音", ""))
+
+
+def keep_local(video: Path) -> bool:
+    m = name_parts(video)
+    return bool(m) and m.group(1).lower() in keep_set
+
+
+def after_upload(video: Path) -> str:
+    return "传完视频也留在电脑上" if keep_local(video) else "传完删除电脑上的视频"
+
+
+def keep_note() -> str:
+    free = shutil.disk_usage(REC_DIR).free / 1e9
+    return (f"\n视频留在电脑上的 recordings 文件夹, 硬盘还剩 {free:.0f} GB"
+            + (f". 空间不多了, 看完请删掉一些 (少于 {MIN_FREE_GB} GB 就不能录制)" if free < KEEP_WARN_GB else ""))
+
+
 def up_caption(video: Path, subbed: bool, note: str = "") -> str:
-    m = re.match(r"(.+)_(\d{8})_(\d{6})$", video.stem.replace("_注音", ""))
+    m = name_parts(video)
     if m:
         u, d, t = m.groups()
         when = f"{d[:4]}-{d[4:6]}-{d[6:]} {t[:2]}:{t[2:4]}"
@@ -1212,10 +1240,11 @@ async def process_upload(item: dict) -> str:
     code = await proc.wait()
     mins = max(1, round((time.time() - start) / 60))
     if code == 0:
-        gone = [Path(p).name for p in item["delete"] if _delete_video(Path(p))]
-        log.info("上传完成: %s, 删除: %s", f.name, gone)
+        keep = keep_local(f)
+        gone = [] if keep else [Path(p).name for p in item["delete"] if _delete_video(Path(p))]
+        log.info("上传完成: %s, %s", f.name, "按 /keep 留在电脑上" if keep else f"删除: {gone}")
         await send_tg(f"已上传到 Telegram (用时约 {mins} 分钟): {f.name}"
-                      + ("\n电脑上的视频已删除" if gone else ""))
+                      + (keep_note() if keep else "\n电脑上的视频已删除" if gone else ""))
         return "done"
     item["tries"] = item.get("tries", 0) + 1
     detail = "\n".join(list(tail)[-2:])
@@ -1443,6 +1472,9 @@ async def handle_command(text: str) -> str:
     names = extract_names(rest)
     if action == "sub" and not names:
         return subtitle_status()
+    if action == "keep" and not names:
+        return ("传完留在电脑上的主播: " + ", ".join("@" + u for u in sorted(keep_set)) if keep_set
+                else "现在所有视频传完都会从电脑上删除.") + "\n设置: /keep 用户名   恢复删除: /nokeep 用户名"
     if not names:
         return f"请在后面写用户名, 例如: /{action} username"
     lines = []
@@ -1476,6 +1508,13 @@ async def handle_command(text: str) -> str:
                 lines.append(f"已开启 @{n} 的自动录制. 他正在直播, 已开始录制")
             else:
                 lines.append(f"已开启 @{n} 的自动录制, 下次开播时自动录")
+        elif action in ("keep", "nokeep"):
+            if VALID_NAME.fullmatch(n) is None:
+                lines.append(f"无法识别「{n}」")
+                continue
+            (keep_set.add if action == "keep" else keep_set.discard)(n)
+            _write_list(KEEP_FILE, sorted(keep_set))
+            lines.append(f"@{n} 的视频以后传完" + ("会留在电脑上 (原片和字幕版)" if action == "keep" else "会从电脑上删除"))
         elif action == "nosub":
             nosub_set.add(n)
             _write_list(NOSUB_FILE, sorted(nosub_set))
@@ -1600,6 +1639,7 @@ async def main() -> None:
     global sub_queue
     load_night()
     nosub_set.update(_read_list(NOSUB_FILE))
+    keep_set.update(_read_list(KEEP_FILE))
     sub_queue = asyncio.Queue()
     left = [v for v in load_sub_pending() if Path(v).exists()]      # 上次没做完的字幕任务
     made = [Path(v) for v in left if sub_output(Path(v)).exists()]          # 其中字幕版已经做好, 只差上传的
@@ -1633,7 +1673,7 @@ async def main() -> None:
     await send_tg(f"监控已启动, 正在盯 {len(monitors)} 个主播"
                   + (f", 其中 {len(record_set)} 个开启了自动录制" if record_set else "") + ".\n"
                   "发 /list 看名单, /add 用户名 添加, /del 用户名 删除, /rec 用户名 开启录制."
-                  + ("\n做好的视频会自动传到 Telegram, 传完删除电脑上的视频." if upload_ready() else ""))
+                  + ("\n做好的视频会自动传到 Telegram, 传完删除电脑上的视频" + (" (" + ", ".join("@" + u for u in sorted(keep_set)) + " 的留着)" if keep_set else "") + "." if upload_ready() else ""))
     asyncio.create_task(recover_leftovers())
     asyncio.create_task(night_watch())
     if SUB_RUN:
