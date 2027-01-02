@@ -854,6 +854,10 @@ async def finalize(u: str, sess: Session, recovered: bool = False) -> None:
     if final.name in heavy_waiting:          # 已经在排队了, 不重复做
         return
     async with heavy(final.name, "转换", need):
+        parts = [p for p in parts if p.exists()]
+        if not parts:                        # 等的时候被你手动删掉了: 不用做, 也不算失败
+            log.info("[@%s] 原始录像已经不在了, 跳过: %s", u, final.name)
+            return
         await finalize_now(u, sess, parts, final, recovered)
 
 
