@@ -716,13 +716,23 @@ async def probe(path: Path) -> dict:
 
 
 async def main_size(parts: list[Path]) -> tuple[int, int]:
-    """整场里出现时间最长的画面宽高. 主播和别人连线时画面形状会变, 所以不能只看开头; 只解码关键帧, 很快."""
+    """整场里出现时间最长的画面形状, 取这种形状里最清晰的宽高. 主播和别人连线时形状会变, 所以不能只看开头;
+    换线路时形状不变、清晰度会变, 不能因为低清的录得久, 就把高清的也缩小. 只解码关键帧, 很快."""
     seen: collections.Counter = collections.Counter()
     for p in parts:
         _, err = await run_ffmpeg(["-skip_frame", "nokey", "-i", str(p), "-map", "0:v:0",
                                    "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"])
         seen.update((int(w), int(h)) for w, h in re.findall(r"Parsed_showinfo.*? s:(\d+)x(\d+) ", err))
-    return max(seen, key=lambda s: (seen[s], s[0] * s[1])) if seen else (0, 0)
+    return pick_size(seen)
+
+
+def pick_size(seen: dict[tuple[int, int], int]) -> tuple[int, int]:
+    def alike(a, b):                         # 宽高比差不到 3% 算同一种形状
+        return abs(a[0] * b[1] - b[0] * a[1]) < 0.03 * b[0] * a[1]
+    if not seen:
+        return 0, 0
+    main = max(seen, key=lambda s: (sum(n for x, n in seen.items() if alike(x, s)), seen[s]))
+    return max((x for x in seen if alike(x, main)), key=lambda x: x[0] * x[1])
 
 
 def frame_size(w: int, h: int) -> tuple[int, int]:
