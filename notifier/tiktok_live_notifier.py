@@ -61,7 +61,6 @@ ROOM_FRESH = 30                    # 查开播的回答里带的直播流地址,
 REC_RETRY_SOON = 60                # TikTok 没回答 (临时拒绝) 而主播还在播: 隔这么久就再试
 NIGHT_FILE = HERE / "night.json"   # 夜里几点到几点做重活, 用 /night 设置
 NOSUB_FILE = HERE / "nosub.json"
-TOP_FILE = HERE / "top.json"         # 优先的主播: 转换、加字幕、上传都先做他们的
 SUB_QUEUE_FILE = HERE / "subtitle_queue.json"
 SUB_HINT = os.getenv("SUBTITLE_HINT", "TikTok 直播, 主播在和观众聊天")
 SUB_RUN = next((p for p in (os.getenv("SUBTITLE_RUN", ""),
@@ -116,7 +115,6 @@ HELP = ("管理主播的指令:\n"
         "关闭自动录制:  /norec 用户名\n"
         "字幕进度:  /sub\n"
         "某人录完不加字幕:  /nosub 用户名  (恢复: /sub 用户名)\n"
-        "优先处理某人的录像:  /top 用户名  (取消: /untop 用户名; 只发 /top 看名单)\n"
         "自动上传到群里的话题: 在那个话题里发 /uploadhere@bot用户名  (关闭: /noupload)\n"
         "上传时打的标签:  /tag 用户名 标签  (例如 /tag tom 汤姆; 只发 /tag 看全部)\n"
         "夜里再转换和加字幕:  /night 02:00 09:00  (马上做: /night now; 不分时间: /night off)\n"
@@ -128,8 +126,6 @@ CMDS = [
     ("noupload", ["/noupload", "关闭上传", "不上传"]),
     ("uploadhere", ["/uploadhere"]),
     ("tag", ["/tag", "标签"]),
-    ("untop", ["/untop", "取消优先"]),
-    ("top", ["/top", "优先"]),
     ("nosub", ["/nosub", "nosub", "不加字幕", "关闭字幕"]),
     ("sub", ["/sub", "sub", "字幕"]),
     ("norec", ["/norec", "/unrec", "norec", "停止录制", "取消录制", "关闭录制", "不录"]),
@@ -558,9 +554,7 @@ async def watch_recording(rec: Recording, sess: Session) -> None:
 night: dict = {"on": False, "start": "02:00", "end": "09:00"}
 heavy_now = False                           # 发了 /night now: 先不管时间, 把排队的做完
 heavy_lock = asyncio.Lock()                 # 转换和加字幕一次只做一件
-heavy_waiting: dict[str, tuple[str, float]] = {}      # 还在等的, 先来的在前: 文件名 -> (在等什么, 大约几分钟)
-top_set: set[str] = set()                   # 优先的主播
-HEAVY_CHECK = 5                             # 排队时隔几秒看一次轮到没有
+heavy_waiting: dict[str, str] = {}          # 还在等的: 文件名 -> 在等什么
 TIME = re.compile(r"(\d{1,2})(?:[:：点](\d{1,2})?)?")
 
 
@@ -595,36 +589,18 @@ def may_start(need: float = 0, now: datetime | None = None) -> bool:
     return gone < length and (need <= length - gone or (need > length and gone < 60))
 
 
-def is_top(file: str) -> bool:
-    """这个录像是不是优先主播的. 文件名是 用户名_日期_时间..."""
-    m = re.match(r"(.+?)_\d{8}_\d{6}", Path(file).name)
-    return bool(m) and m.group(1).lower() in top_set
-
-
-def next_heavy() -> str | None:
-    """下一件该做的: 现在做得完的里面, 优先主播的在前, 其余先来先做."""
-    ready = [n for n, (_, need) in heavy_waiting.items() if may_start(need)]
-    return min(ready, key=lambda n: not is_top(n), default=None)
-
-
-class TopQueue(asyncio.Queue):
-    """先来先做, 但优先主播的排到最前面."""
-    def _get(self):
-        for i, x in enumerate(self._queue):
-            if is_top(x["file"]):
-                del self._queue[i]
-                return x
-        return self._queue.popleft()
-
-
 @contextlib.asynccontextmanager
 async def heavy(name: str, what: str, need: float = 0):
     """排队等到可以做重活, 一次只放一件进来."""
-    heavy_waiting[name] = (what, need)
+    heavy_waiting[name] = what
     try:
-        while heavy_lock.locked() or next_heavy() != name:
-            await asyncio.sleep(HEAVY_CHECK)
-        await heavy_lock.acquire()
+        while True:
+            while not may_start(need):
+                await asyncio.sleep(20)
+            await heavy_lock.acquire()
+            if may_start(need):              # 排到的时候可能已经过了结束时间
+                break
+            heavy_lock.release()
     finally:
         heavy_waiting.pop(name, None)
     try:
@@ -1075,36 +1051,32 @@ async def process_subtitle(v: str) -> None:
 
 
 async def subtitle_worker() -> None:
-    jobs: set[asyncio.Task] = set()
+    tries: collections.Counter = collections.Counter()
     while True:
-        t = asyncio.create_task(subtitle_job(await sub_queue.get()))      # 谁先做由 heavy() 决定, 一次只做一件
-        jobs.add(t)
-        t.add_done_callback(jobs.discard)
-
-
-async def subtitle_job(v: str) -> None:
-    video = Path(v)
-    for left in (2, 1, 0):
+        v = await sub_queue.get()
         try:
-            if sub_output(video).exists() or not video.exists():
-                await process_subtitle(v)                    # 只差上传, 不用等到夜里
+            if sub_output(Path(v)).exists() or not Path(v).exists():
+                await process_subtitle(v)                            # 只差上传, 不用等到夜里
             else:
-                need = (await probe(video))["dur"] / 60 if FFMPEG else 0
-                async with heavy(video.name, "加字幕", need):      # 一分钟视频大约要一分钟
-                    try:
-                        await process_subtitle(v)
-                    finally:
-                        sub_current.clear()
-            break
+                need = (await probe(Path(v)))["dur"] / 60 if FFMPEG else 0
+                async with heavy(Path(v).name, "加字幕", need):      # 一分钟视频大约要一分钟
+                    await process_subtitle(v)
+        except asyncio.CancelledError:
+            raise                      # 程序退出: 留在队列文件里, 下次启动接着做
         except Exception as e:
-            log.warning("自动字幕出错 (%s): %r", video.name, e)
-            if left:                         # 程序自己出错: 再做, 已经听写、翻译好的会直接用
+            log.warning("自动字幕出错 (%s): %r", Path(v).name, e)
+            sub_current.clear()
+            tries[v] += 1
+            if tries[v] < 3:                 # 程序自己出错: 留在队列里再做, 已经听写、翻译好的会直接用
+                sub_queue.put_nowait(v)
                 await asyncio.sleep(5)
                 continue
-            await send_tg(f"{video.name} 加字幕时程序连续出错 3 次, 先不做了, 视频留在电脑上.\n{e!r}"[:500])
-    if v in sub_pending:                     # 程序退出时走不到这里: 留在队列文件里, 下次启动接着做
-        sub_pending.remove(v)
-        save_sub_pending()
+            await send_tg(f"{Path(v).name} 加字幕时程序连续出错 3 次, 先不做了, 视频留在电脑上.\n{e!r}"[:500])
+        sub_current.clear()
+        tries.pop(v, None)
+        if v in sub_pending:
+            sub_pending.remove(v)
+            save_sub_pending()
 
 
 def subtitle_status() -> str:
@@ -1117,15 +1089,13 @@ def subtitle_status() -> str:
     waiting = [Path(v).name for v in sub_pending if Path(v).name != sub_current.get("name")]
     if waiting:
         lines.append("排队中: " + ", ".join(waiting))
-    todo = [f"{n} ({w})" for n, (w, _) in heavy_waiting.items() if n not in waiting]
+    todo = [f"{n} ({w})" for n, w in heavy_waiting.items() if Path(n).name not in waiting]
     if todo:
         lines.append("等着做: " + ", ".join(todo))
     if not lines:
         lines.append("目前没有要加字幕的视频.")
     if night["on"]:
         lines.append(night_text().splitlines()[0])
-    if top_set:
-        lines.append("优先处理: " + ", ".join("@" + u for u in sorted(top_set)))
     if nosub_set:
         lines.append("录完不加字幕的主播: " + ", ".join("@" + u for u in sorted(nosub_set)))
     return "\n".join(lines + upload_status())
@@ -1395,13 +1365,6 @@ async def handle_command(text: str) -> str:
         return HELP
     if action == "night":
         return set_night(rest)
-    if action in ("top", "untop"):
-        for n in filter(VALID_NAME.fullmatch, extract_names(rest)):
-            (top_set.add if action == "top" else top_set.discard)(n)
-        if rest.strip():
-            _write_list(TOP_FILE, sorted(top_set))
-        return ("优先处理: " + ", ".join("@" + u for u in sorted(top_set)) + "\n他们的录像先转换、加字幕、上传. 正在做的不会被打断."
-                if top_set else "没有优先的主播. 添加: /top 用户名")
     if action == "list":
         if not monitors:
             return "名单是空的. 发 /add 用户名 来添加."
@@ -1603,7 +1566,6 @@ async def main() -> None:
     record_set.update(u for u in _read_list(RECORD_FILE) if u in monitors)
     global sub_queue
     load_night()
-    top_set.update(_read_list(TOP_FILE))
     nosub_set.update(_read_list(NOSUB_FILE))
     sub_queue = asyncio.Queue()
     left = [v for v in load_sub_pending() if Path(v).exists()]      # 上次没做完的字幕任务
@@ -1614,7 +1576,7 @@ async def main() -> None:
             sub_queue.put_nowait(v)
     save_sub_pending()
     global up_queue
-    up_queue = TopQueue()
+    up_queue = asyncio.Queue()
     if upload_ready():
         for x in load_up_pending():                   # 上次没传完的
             if Path(x["file"]).exists():
