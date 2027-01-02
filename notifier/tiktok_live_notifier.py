@@ -919,20 +919,31 @@ async def recover_leftovers() -> None:
     """上次程序退出时没整理完的原始片段, 启动时补做."""
     if not REC_DIR.exists():
         return
-    fresh = [p for p in REC_DIR.glob("*.raw.*") if time.time() - p.stat().st_mtime < 120]
-    old = [p for p in REC_DIR.glob("*.raw.*") if p not in fresh]
-    await _recover(old)
-    if fresh:                                # 刚写过的可能还在写, 过两分钟大小没变再做
-        sizes = {p: p.stat().st_size for p in fresh}
+    shows: dict[str, list[Path]] = {}
+    for p in REC_DIR.glob("*.raw.*"):
+        shows.setdefault(_show(p), []).append(p)
+    # 同一场的几段要一起做: 只要有一段刚写过 (可能还在写), 整场都过两分钟再做
+    fresh = [v for v in shows.values() if any(time.time() - p.stat().st_mtime < 120 for p in v)]
+    for v in shows.values():
+        if v not in fresh:
+            await _recover(v)
+    if fresh:
+        sizes = {p: p.stat().st_size for v in fresh for p in v}
         await asyncio.sleep(130)
-        await _recover([p for p in fresh if p.exists() and p.stat().st_size == sizes[p]])
+        for v in fresh:
+            if all(not p.exists() or p.stat().st_size == sizes[p] for p in v):
+                await _recover([p for p in v if p.exists()])
+
+
+def _show(p: Path) -> str:
+    """同一场直播的几段录像, 名字去掉「第几段」以后是一样的"""
+    return re.sub(r"(_part\d+)?\.raw\..*$", "", p.name)
 
 
 async def _recover(files: list[Path]) -> None:
     groups: dict[str, list[Path]] = {}
     for p in files:
-        key = re.sub(r"(_part\d+)?\.raw\..*$", "", p.name)
-        groups.setdefault(key, []).append(p)
+        groups.setdefault(_show(p), []).append(p)
 
     def part_no(p: Path) -> int:
         m = re.search(r"_part(\d+)\.raw\.", p.name)
