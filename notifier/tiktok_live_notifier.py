@@ -72,6 +72,7 @@ UPLOADER = HERE / "tg_upload.py"
 UP_QUEUE_FILE = HERE / "upload_queue.json"
 UP_SINCE_FILE = HERE / "upload_since.txt"     # 这个时间之后做好的字幕版视频, 启动时补传
 UP_TARGET_FILE = HERE / "upload_target.json"  # 传到哪个群的哪个话题: 在那里发 /uploadhere@bot名 设置
+SOURCES_FILE = HERE / "sources.json"          # 每段录像录的是哪种画质 (origin = TikTok 的原画), 上传说明里要写
 KEEP_FILE = HERE / "keep.json"                # 这些主播的视频传完不删, 用 /keep 用户名 设置
 KEEP_WARN_GB = 20                             # 留着视频时, 硬盘剩余少于这个数就提醒
 TAG_FILE = HERE / "upload_tags.json"          # 上传时给某个主播打的标签, 用 /tag 用户名 标签 设置
@@ -362,6 +363,35 @@ async def terminate(proc) -> None:
             pass
 
 
+def load_sources() -> dict[str, str]:
+    try:
+        d = json.loads(SOURCES_FILE.read_text("utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def note_source(name: str, quality: str, drop: tuple[str, ...] = ()) -> None:
+    """记下一段录像 (或一场成品) 的画质来源. 存盘, 因为转换和上传常常在重启以后."""
+    d = {k: v for k, v in load_sources().items() if k != name and k not in drop}
+    d[name] = quality
+    tmp = SOURCES_FILE.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(dict(list(d.items())[-500:]), ensure_ascii=False, indent=2), "utf-8")
+        os.replace(tmp, SOURCES_FILE)
+    except OSError as e:
+        log.warning("画质来源没记下来: %r", e)
+
+
+def main_source(parts: list[Path]) -> str:
+    """整场的来源: 九成以上 (按大小) 是同一种才算, 否则是 mixed"""
+    d, size = load_sources(), collections.Counter()
+    for p in parts:
+        size[d.get(p.name.split(".raw.")[0], "?")] += p.stat().st_size
+    name, n = size.most_common(1)[0]
+    return name if n >= 0.9 * sum(size.values()) else "mixed"
+
+
 async def start_recording(u: str) -> None:
     if u in recorders or time.time() < rec_retry_at.get(u, 0):
         return
@@ -383,6 +413,8 @@ async def start_recording(u: str) -> None:
         sess.api_status, urls = await stream_urls(u)
         label = f"{label}, {urls[0][0]}" if urls else f"{label}, 没拿到地址 (状态 {sess.api_status})"
         cmd = [sys.executable, str(FETCHER), urls[0][1] if urls else "", f"{base}.raw.flv"]
+        if urls:
+            note_source(base.name, urls[0][0].split("/")[0])
     else:
         cmd = recorder_command(u, base, sess.fmt)
     proc = await asyncio.create_subprocess_exec(
@@ -923,6 +955,7 @@ async def finalize_now(u: str, sess: Session, parts: list[Path], final: Path, re
         await send_tg(f"{head}@{u} 录制结束, 但转换合并失败. 原始片段保留在 recordings 文件夹, "
                       f"可以用 VLC 或 IINA 播放: {names}")
         return
+    note_source(final.stem, main_source(parts), tuple(p.name.split(".raw.")[0] for p in parts))
     kept: list[Path] = []
     for p in parts:
         if short:                                # 结果明显太短: 原始录像留着, 方便查原因或自己打开看
@@ -1197,6 +1230,31 @@ def up_caption(video: Path, subbed: bool, note: str = "") -> str:
     return f"[自动上传] @{u} 直播录像 {when}\n{'中文字幕版' if subbed else '原版'}{note}\n{tag}"
 
 
+def tier(w: int, h: int) -> str:
+    """清晰度按长边归档: 1920 是 1080P, 1280 是 720P. 不到一档就算低的那一档 (容许差 2%)"""
+    for side, p in ((3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (960, 540), (854, 480)):
+        if max(w, h) >= 0.98 * side:
+            return f"{p}P"
+    return "360P"
+
+
+async def with_quality(caption: str, video: Path) -> str:
+    """在「中文字幕版」后面写上这个视频实际的清晰度, 录的是 TikTok 原画就再写 Original"""
+    try:
+        i = await probe(video)
+    except Exception as e:
+        log.warning("读不出清晰度: %s: %r", video.name, e)
+        return caption
+    lines = caption.split("\n")
+    if not i["w"] or len(lines) < 2:
+        return caption
+    lines[1] += "  " + tier(i["w"], i["h"])
+    if load_sources().get(video.stem.replace("_注音", "")) == "origin":
+        lines[1] += " Original"
+    log.info("%s: %dx%d, 说明里写: %s", video.name, i["w"], i["h"], lines[1])
+    return "\n".join(lines)
+
+
 def enqueue_upload(file: Path, delete: list[Path], caption: str) -> None:
     if up_queue is None or not upload_ready():
         return
@@ -1226,10 +1284,11 @@ async def process_upload(item: dict) -> str:
     if not f.exists():
         return "gone"
     start = time.time()
+    caption = await with_quality(item["caption"], f)
     log.info("开始上传到 Telegram: %s", f.name)
     tail: collections.deque[str] = collections.deque(maxlen=4)
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, str(UPLOADER), str(f), "--caption", item["caption"],
+        sys.executable, str(UPLOADER), str(f), "--caption", caption,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, start_new_session=True)
     up_current.update(name=f.name, start=start, proc=proc, pct="")
